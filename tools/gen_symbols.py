@@ -279,7 +279,7 @@ def build_numpad_layout(identifier, language, display_name, keys):
 
 
 def write_layout(filename, layout):
-    path = os.path.join(REPO_ROOT, filename)
+    path = os.path.join(REPO_ROOT, "layouts", filename)
     data = json.dumps(layout, ensure_ascii=False, separators=(",", ":"))
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(data)
