@@ -1,0 +1,135 @@
+//! Thin SendInput layer. Owner: worker A. Interface is fixed.
+
+use crate::action::Output;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY,
+};
+
+/// `VK_LEFT` (arrow left).
+const VK_LEFT: u16 = 0x25;
+/// `VK_RIGHT` (arrow right).
+const VK_RIGHT: u16 = 0x27;
+/// `VK_OEM_MINUS` ('-' on a JIS/ANSI keyboard).
+const VK_OEM_MINUS: u16 = 0xBD;
+
+/// No modifier flags.
+const NO_FLAGS: KEYBD_EVENT_FLAGS = KEYBD_EVENT_FLAGS(0);
+
+/// Builds a keyboard `INPUT` for a virtual key with the given flags.
+fn key_input(vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Builds a `KEYEVENTF_UNICODE` keyboard `INPUT` for one UTF-16 unit.
+fn unicode_input(unit: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Emits one output via SendInput. `Output::SwitchTab` is ignored here
+/// (the window handles it). Each call issues at most one SendInput call.
+pub fn emit(output: &Output) {
+    let inputs = build_inputs(output);
+    if inputs.is_empty() {
+        return;
+    }
+    // A short return means input was blocked (UIPI); nothing to recover here.
+    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// Pure translation from an [`Output`] to the `INPUT` events that produce it.
+/// Kept separate from [`emit`] so it can be unit-tested without Win32.
+pub fn build_inputs(output: &Output) -> Vec<INPUT> {
+    let mut inputs = Vec::new();
+    match output {
+        Output::Romaji(s) => {
+            for c in s.chars() {
+                let vk = match c {
+                    'a'..='z' => 0x41 + (c as u16 - 'a' as u16),
+                    '-' => VK_OEM_MINUS,
+                    _ => continue,
+                };
+                inputs.push(key_input(vk, NO_FLAGS));
+                inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+            }
+        }
+        Output::Unicode(s) => {
+            for unit in s.encode_utf16() {
+                inputs.push(unicode_input(unit, KEYEVENTF_UNICODE));
+                inputs.push(unicode_input(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
+        }
+        Output::Vk { vk, count } => {
+            let extended = matches!(*vk, VK_LEFT | VK_RIGHT);
+            let (down_flags, up_flags) = if extended {
+                (
+                    KEYEVENTF_EXTENDEDKEY,
+                    KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                )
+            } else {
+                (NO_FLAGS, KEYEVENTF_KEYUP)
+            };
+            for _ in 0..*count {
+                inputs.push(key_input(*vk, down_flags));
+                inputs.push(key_input(*vk, up_flags));
+            }
+        }
+        Output::SwitchTab(_) => {}
+    }
+    inputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_of(input: &INPUT) -> KEYBDINPUT {
+        // Safety: every input built here is a keyboard event.
+        unsafe { input.Anonymous.ki }
+    }
+
+    #[test]
+    fn romaji_maps_letters_to_virtual_keys() {
+        let inputs = build_inputs(&Output::Romaji("ka".to_string()));
+        assert_eq!(inputs.len(), 4);
+        let vks: Vec<u16> = inputs.iter().map(|i| key_of(i).wVk.0).collect();
+        assert_eq!(vks, vec![0x4B, 0x4B, 0x41, 0x41]);
+        assert!(!key_of(&inputs[0]).dwFlags.contains(KEYEVENTF_KEYUP));
+        assert!(key_of(&inputs[1]).dwFlags.contains(KEYEVENTF_KEYUP));
+        assert!(!key_of(&inputs[2]).dwFlags.contains(KEYEVENTF_KEYUP));
+        assert!(key_of(&inputs[3]).dwFlags.contains(KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn unicode_uses_scan_code() {
+        let inputs = build_inputs(&Output::Unicode("あ".to_string()));
+        assert_eq!(inputs.len(), 2);
+        for input in &inputs {
+            let ki = key_of(input);
+            assert!(ki.dwFlags.contains(KEYEVENTF_UNICODE));
+            assert_eq!(ki.wScan, 0x3042);
+        }
+    }
+}
