@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        shell: pwsh
+        run: cargo clippy --all-targets --release -- -D warnings
+
+      - name: Tests
+        shell: pwsh
+        run: cargo test --release
+
+      - name: Build
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Report binary size
+        shell: pwsh
+        run: |
+          $exe = "target/release/potatouch.exe"
+          $sizeKb = (Get-Item $exe).Length / 1KB
+          Write-Host ("potatouch.exe: {0:N1} KB" -f $sizeKb)
+
+      - name: Prepare Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Regenerate symbol layouts
+        shell: pwsh
+        run: python tools/gen_symbols.py
+
+      - name: Verify generated layouts are up to date
+        shell: pwsh
+        run: git diff --exit-code -- layouts
