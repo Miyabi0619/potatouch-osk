@@ -1,5 +1,13 @@
 #![windows_subsystem = "windows"]
+// `Key::Custom(CustomKey)` is far larger than `Key::System(SystemKey)`; the
+// layout enum is fixed, so the size imbalance is accepted.
+#![allow(clippy::large_enum_variant)]
 
+mod action;
+mod layout;
+mod render;
+mod romaji;
+mod sender;
 mod tray;
 mod window;
 
@@ -10,6 +18,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::Pointer::EnableMouseInPointer;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, MSG,
 };
@@ -17,6 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn main() -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        // Route mouse input through WM_POINTER* so touch, pen and mouse share
+        // one code path. Failure only means the mouse stays on WM_MOUSE*.
+        let _ = EnableMouseInPointer(true);
     }
 
     // Single instance. The handle is kept alive until the process exits.
