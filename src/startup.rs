@@ -5,8 +5,9 @@ use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS,
+    REG_SZ,
 };
 
 /// Registry key that Windows scans at sign-in.
@@ -28,10 +29,18 @@ pub fn is_enabled() -> bool {
     status.is_ok()
 }
 
-/// Adds (`true`) or removes (`false`) the Run value. Removing a value that is
-/// not there succeeds.
+/// Adds (`true`) or removes (`false`) the Run value. Removing a value (or a
+/// Run key) that is not there succeeds.
 pub fn set(enabled: bool) -> Result<()> {
-    let key = open(KEY_SET_VALUE)?;
+    let key = if enabled {
+        create()?
+    } else {
+        match open(KEY_SET_VALUE) {
+            Ok(key) => key,
+            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    };
     let result = if enabled {
         write_value(key)
     } else {
@@ -50,6 +59,26 @@ pub fn set(enabled: bool) -> Result<()> {
 fn open(access: REG_SAM_FLAGS) -> Result<HKEY> {
     let mut key = HKEY::default();
     unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, access, &mut key) }.ok()?;
+    Ok(key)
+}
+
+/// Opens the Run key for writing, creating it when a fresh profile has none.
+fn create() -> Result<HKEY> {
+    let mut key = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        )
+    }
+    .ok()?;
     Ok(key)
 }
 
