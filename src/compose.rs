@@ -12,6 +12,9 @@ pub const DEFAULT_MULTITAP_TIMEOUT_MS: u32 = 800;
 
 /// `VK_BACK` (Backspace).
 const VK_BACK: u16 = 0x08;
+/// `VK_CONVERT` (変換). MS-IME converts the composition with it, or
+/// reconverts (再変換) the committed text at the caret when there is none.
+const VK_CONVERT: u16 = 0x1C;
 
 /// Flick directions in the order used by the multi-tap cycle.
 const CYCLE_DIRECTIONS: [Direction; 4] = [
@@ -161,8 +164,14 @@ impl Composer {
         }
 
         // (e) The ↶ key walks an in-progress multi-tap run back one step.
+        // With no run in progress it sends 変換 for reconversion (再変換).
         if has_toggle_cursor_bar(custom) {
-            if let Some(pending) = self.pending.as_mut() {
+            let timeout_ms = self.timeout_ms;
+            if let Some(pending) = self
+                .pending
+                .as_mut()
+                .filter(|pending| now_ms.wrapping_sub(pending.last_ms) <= timeout_ms)
+            {
                 if pending.step > 0 {
                     pending.step -= 1;
                     pending.last_ms = now_ms;
@@ -176,9 +185,14 @@ impl Composer {
                         Output::Romaji(romaji_of(kana)),
                     ];
                 }
+                // At step 0 there is nothing to step back to.
+                return Vec::new();
             }
-            // TODO(M3): reconversion (再変換) when no multi-tap is pending.
-            return Vec::new();
+            self.reset();
+            return vec![Output::Vk {
+                vk: VK_CONVERT,
+                count: 1,
+            }];
         }
 
         // (b) Centre press: multi-tap for cycling kana keys, plain otherwise.
@@ -702,14 +716,54 @@ mod tests {
         );
     }
 
+    fn convert() -> Vec<Output> {
+        vec![Output::Vk {
+            vk: VK_CONVERT,
+            count: 1,
+        }]
+    }
+
     #[test]
-    fn toggle_cursor_bar_without_pending_is_silent() {
+    fn toggle_cursor_bar_without_pending_reconverts() {
         let layout = ja_layout();
         let toggle = toggle_cursor_bar_index(&layout);
         let mut composer = Composer::new(true, 800);
         assert_eq!(
             composer.press(&layout, toggle, FlickDir::Center, 1000),
-            Vec::new()
+            convert()
+        );
+    }
+
+    #[test]
+    fn toggle_cursor_bar_after_timeout_reconverts() {
+        let layout = ja_layout();
+        let ka = key_index(&layout, "か");
+        let toggle = toggle_cursor_bar_index(&layout);
+        let mut composer = Composer::new(true, 800);
+        composer.press(&layout, ka, FlickDir::Center, 1000);
+        composer.press(&layout, ka, FlickDir::Center, 1100);
+        // 1100 + 800 is the last moment the run is alive.
+        assert_eq!(
+            composer.press(&layout, toggle, FlickDir::Center, 1901),
+            convert()
+        );
+        // The run is gone: the next か starts a new run instead of cycling.
+        assert_eq!(
+            composer.press(&layout, ka, FlickDir::Center, 2000),
+            romaji("ka")
+        );
+    }
+
+    #[test]
+    fn toggle_cursor_bar_reconverts_after_multitap_off_input() {
+        let layout = ja_layout();
+        let ka = key_index(&layout, "か");
+        let toggle = toggle_cursor_bar_index(&layout);
+        let mut composer = Composer::new(false, 800);
+        composer.press(&layout, ka, FlickDir::Center, 1000);
+        assert_eq!(
+            composer.press(&layout, toggle, FlickDir::Center, 1100),
+            convert()
         );
     }
 
