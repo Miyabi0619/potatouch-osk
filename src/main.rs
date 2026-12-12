@@ -6,6 +6,8 @@
 mod action;
 mod compose;
 mod config;
+mod emoji;
+mod emoji_data;
 mod flick;
 mod fullkb;
 mod ime;
