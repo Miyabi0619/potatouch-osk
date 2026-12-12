@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::{w, Error, Result};
+use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIN_SELECT,
@@ -10,9 +10,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::window;
@@ -21,6 +21,7 @@ const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const CMD_TOGGLE: i32 = 1;
 const CMD_QUIT: i32 = 2;
+const CMD_MULTITAP: i32 = 3;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -110,7 +111,20 @@ unsafe fn show_menu(hwnd: HWND) {
         return;
     };
 
+    let multitap_flags = if window::multitap() {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
     let mut built = AppendMenuW(menu, MF_STRING, CMD_TOGGLE as usize, w!("表示/非表示")).is_ok()
+        && AppendMenuW(
+            menu,
+            multitap_flags,
+            CMD_MULTITAP as usize,
+            w!("ガラケー打ち"),
+        )
+        .is_ok()
+        && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_ok()
         && AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("終了")).is_ok();
 
     let mut point = POINT::default();
@@ -134,6 +148,7 @@ unsafe fn show_menu(hwnd: HWND) {
 
         match command.0 {
             CMD_TOGGLE => window::toggle(),
+            CMD_MULTITAP => window::set_multitap(!window::multitap()),
             CMD_QUIT => {
                 let _ = DestroyWindow(hwnd);
             }

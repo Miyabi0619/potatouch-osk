@@ -27,7 +27,11 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-use crate::layout::{inset, key_rect, Key, KeyColor, KeyEntry, Label, Layout, RectF, SystemKey};
+use crate::flick::FlickDir;
+use crate::layout::{
+    inset, key_rect, CustomKey, Direction, Key, KeyColor, KeyEntry, Label, Layout, RectF,
+    SystemKey, Variation,
+};
 
 /// Fraction of a key cell used as the gap between neighbouring keys.
 const GAP_RATIO: f32 = 0.03;
@@ -57,6 +61,17 @@ const KEY_SELECTED: D2D1_COLOR_F = rgb(0x8A, 0xB4, 0xF8);
 const KEY_PRESSED: D2D1_COLOR_F = rgb(0x5F, 0x63, 0x68);
 /// Label colour.
 const LABEL: D2D1_COLOR_F = rgb(0xFF, 0xFF, 0xFF);
+/// Label colour on a highlighted (#8AB4F8) key (#202124).
+const LABEL_DARK: D2D1_COLOR_F = rgb(0x20, 0x21, 0x24);
+/// Drag bar background (#2A2B2E).
+const BAR: D2D1_COLOR_F = rgb(0x2A, 0x2B, 0x2E);
+/// Grip pill on the drag bar (#9AA0A6).
+const GRIP: D2D1_COLOR_F = rgb(0x9A, 0xA0, 0xA6);
+
+/// Grip width as a fraction of the bar height (36 DIP on a 28 DIP bar).
+const GRIP_WIDTH_RATIO: f32 = 36.0 / 28.0;
+/// Grip height as a fraction of the bar height (4 DIP on a 28 DIP bar).
+const GRIP_HEIGHT_RATIO: f32 = 4.0 / 28.0;
 
 /// Builds an opaque colour from 8-bit channels.
 const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
@@ -68,13 +83,24 @@ const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     }
 }
 
-/// One solid brush per key colour plus the label brush.
+/// Geometry of one frame in pixels: the drag bar sits on top of the key area.
+#[derive(Clone, Copy)]
+struct Frame {
+    width: f32,
+    bar_height: f32,
+    keys_height: f32,
+}
+
+/// One solid brush per key colour plus the label brushes.
 struct Brushes {
     normal: ID2D1SolidColorBrush,
     special: ID2D1SolidColorBrush,
     selected: ID2D1SolidColorBrush,
     pressed: ID2D1SolidColorBrush,
     label: ID2D1SolidColorBrush,
+    dark: ID2D1SolidColorBrush,
+    bar: ID2D1SolidColorBrush,
+    grip: ID2D1SolidColorBrush,
 }
 
 /// Cached text formats, tied to the key height they were built for.
@@ -121,8 +147,17 @@ impl Renderer {
     }
 
     /// Paints `layout` into `hwnd`. `pressed` holds the indexes of keys that
-    /// are currently held down.
-    pub(crate) fn draw(&mut self, hwnd: HWND, layout: &Layout, pressed: &[usize]) {
+    /// are currently held down. `guide` is the key whose flick guide is
+    /// shown, with the current flick direction. `bar_height` is the height
+    /// in pixels of the drag bar above the key area.
+    pub(crate) fn draw(
+        &mut self,
+        hwnd: HWND,
+        layout: &Layout,
+        pressed: &[usize],
+        guide: Option<(usize, FlickDir)>,
+        bar_height: f32,
+    ) {
         let mut client = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
             return;
@@ -134,12 +169,19 @@ impl Renderer {
             return;
         }
 
+        let bar_height = bar_height.clamp(0.0, height as f32);
+        let keys_height = height as f32 - bar_height;
         let (width, height) = (width as u32, height as u32);
-        if !self.ensure(hwnd, width, height, key_height(layout, height as f32)) {
+        if !self.ensure(hwnd, width, height, key_height(layout, keys_height)) {
             return;
         }
 
-        if self.paint(layout, pressed, width as f32, height as f32) {
+        let frame = Frame {
+            width: width as f32,
+            bar_height,
+            keys_height,
+        };
+        if self.paint(layout, pressed, guide, frame) {
             self.drop_target();
         }
     }
@@ -203,7 +245,13 @@ impl Renderer {
 
     /// Draws one frame. Returns `true` when the render target must be
     /// recreated.
-    fn paint(&self, layout: &Layout, pressed: &[usize], width: f32, height: f32) -> bool {
+    fn paint(
+        &self,
+        layout: &Layout,
+        pressed: &[usize],
+        guide: Option<(usize, FlickDir)>,
+        frame: Frame,
+    ) -> bool {
         let (Some(target), Some(brushes), Some(text)) = (
             self.target.as_ref(),
             self.brushes.as_ref(),
@@ -217,23 +265,20 @@ impl Renderer {
             target.Clear(Some(&BACKGROUND));
         }
 
+        draw_bar(target, brushes, frame);
+
         for (index, entry) in layout.interface.keys.iter().enumerate() {
-            let rect = inset(key_rect(layout, index, width, height), GAP_RATIO);
-            if rect.w <= 0.0 || rect.h <= 0.0 {
+            let Some(rect) = key_cell(layout, index, frame) else {
                 continue;
-            }
+            };
 
             let brush = key_brush(brushes, entry, pressed.contains(&index));
-            let radius = rect.w.min(rect.h) * RADIUS_RATIO;
-            let rounded = D2D1_ROUNDED_RECT {
-                rect: to_rect(rect),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            unsafe {
-                target.FillRoundedRectangle(&rounded, brush);
-            }
-            draw_label(target, brushes, text, &layout.language, entry, rect);
+            fill_rounded(target, brush, rect);
+            draw_label(target, &brushes.label, text, &layout.language, entry, rect);
+        }
+
+        if let Some((index, dir)) = guide {
+            draw_guide(target, brushes, text, layout, index, dir, frame);
         }
 
         match unsafe { target.EndDraw(None, None) } {
@@ -246,6 +291,134 @@ impl Renderer {
     fn drop_target(&mut self) {
         self.target = None;
         self.brushes = None;
+    }
+}
+
+/// Drawn (inset) rectangle of key `index` in client coordinates, or `None`
+/// when it has no area.
+fn key_cell(layout: &Layout, index: usize, frame: Frame) -> Option<RectF> {
+    let cell = key_rect(layout, index, frame.width, frame.keys_height);
+    let mut rect = inset(cell, GAP_RATIO);
+    rect.y += frame.bar_height;
+    (rect.w > 0.0 && rect.h > 0.0).then_some(rect)
+}
+
+/// Fills a rounded rectangle with the key corner radius.
+fn fill_rounded(target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, rect: RectF) {
+    let radius = rect.w.min(rect.h) * RADIUS_RATIO;
+    let rounded = D2D1_ROUNDED_RECT {
+        rect: to_rect(rect),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        target.FillRoundedRectangle(&rounded, brush);
+    }
+}
+
+/// Draws the drag bar with its centred grip.
+fn draw_bar(target: &ID2D1HwndRenderTarget, brushes: &Brushes, frame: Frame) {
+    if frame.bar_height <= 0.0 {
+        return;
+    }
+
+    let bar = RectF {
+        x: 0.0,
+        y: 0.0,
+        w: frame.width,
+        h: frame.bar_height,
+    };
+    unsafe {
+        target.FillRectangle(&to_rect(bar), &brushes.bar);
+    }
+
+    let grip_w = frame.bar_height * GRIP_WIDTH_RATIO;
+    let grip_h = frame.bar_height * GRIP_HEIGHT_RATIO;
+    let grip = D2D1_ROUNDED_RECT {
+        rect: to_rect(RectF {
+            x: (frame.width - grip_w) * 0.5,
+            y: (frame.bar_height - grip_h) * 0.5,
+            w: grip_w,
+            h: grip_h,
+        }),
+        radiusX: grip_h * 0.5,
+        radiusY: grip_h * 0.5,
+    };
+    unsafe {
+        target.FillRoundedRectangle(&grip, &brushes.grip);
+    }
+}
+
+/// Draws the flick guide for the pressed key `index`: the key itself is
+/// highlighted and one box per flick variation sits next to it. The render
+/// target clips boxes that extend past the client area.
+fn draw_guide(
+    target: &ID2D1HwndRenderTarget,
+    brushes: &Brushes,
+    text: &TextFormats,
+    layout: &Layout,
+    index: usize,
+    dir: FlickDir,
+    frame: Frame,
+) {
+    let (Some(entry), Some(rect)) = (
+        layout.interface.keys.get(index),
+        key_cell(layout, index, frame),
+    ) else {
+        return;
+    };
+    let Key::Custom(custom) = &entry.key else {
+        return;
+    };
+
+    fill_rounded(target, &brushes.selected, rect);
+    draw_label(target, &brushes.dark, text, &layout.language, entry, rect);
+
+    for variation in &custom.variations {
+        let Variation::Flick {
+            direction: Some(direction),
+            key,
+        } = variation
+        else {
+            continue;
+        };
+        let Some((flick, offset_x, offset_y)) = guide_offset(*direction) else {
+            continue;
+        };
+
+        let boxed = RectF {
+            x: rect.x + offset_x * rect.w,
+            y: rect.y + offset_y * rect.h,
+            ..rect
+        };
+        let active = flick == dir;
+        let (fill, label_brush) = if active {
+            (&brushes.selected, &brushes.dark)
+        } else {
+            (&brushes.pressed, &brushes.label)
+        };
+        fill_rounded(target, fill, boxed);
+        draw_text(target, label_brush, &text.main, variation_text(key), boxed);
+    }
+}
+
+/// Flick direction and the box offset (in key sizes) for a variation.
+fn guide_offset(direction: Direction) -> Option<(FlickDir, f32, f32)> {
+    match direction {
+        Direction::Left => Some((FlickDir::Left, -1.0, 0.0)),
+        Direction::Top => Some((FlickDir::Top, 0.0, -1.0)),
+        Direction::Right => Some((FlickDir::Right, 1.0, 0.0)),
+        Direction::Bottom => Some((FlickDir::Bottom, 0.0, 1.0)),
+        Direction::Unknown => None,
+    }
+}
+
+/// Text shown in a flick guide box.
+fn variation_text(key: &CustomKey) -> &str {
+    match &key.design.label {
+        Label::Text { text } => text,
+        Label::MainAndDirections { main, .. } => main,
+        Label::SystemImage { .. } | Label::None => "",
     }
 }
 
@@ -295,6 +468,9 @@ fn create_brushes(target: &ID2D1HwndRenderTarget) -> Result<Brushes> {
             selected: target.CreateSolidColorBrush(&KEY_SELECTED, None)?,
             pressed: target.CreateSolidColorBrush(&KEY_PRESSED, None)?,
             label: target.CreateSolidColorBrush(&LABEL, None)?,
+            dark: target.CreateSolidColorBrush(&LABEL_DARK, None)?,
+            bar: target.CreateSolidColorBrush(&BAR, None)?,
+            grip: target.CreateSolidColorBrush(&GRIP, None)?,
         })
     }
 }
@@ -389,7 +565,7 @@ fn key_brush<'a>(
 /// Draws the label of one key inside `rect`.
 fn draw_label(
     target: &ID2D1HwndRenderTarget,
-    brushes: &Brushes,
+    label_brush: &ID2D1SolidColorBrush,
     text: &TextFormats,
     language: &str,
     entry: &KeyEntry,
@@ -399,7 +575,7 @@ fn draw_label(
         Key::System(system) => {
             draw_text(
                 target,
-                &brushes.label,
+                label_brush,
                 &text.main,
                 system_label(system, language),
                 rect,
@@ -407,13 +583,13 @@ fn draw_label(
         }
         Key::Custom(custom) => match &custom.design.label {
             Label::Text { text: label } => {
-                draw_text(target, &brushes.label, &text.main, label, rect);
+                draw_text(target, label_brush, &text.main, label, rect);
             }
             Label::SystemImage { system_image } => {
-                draw_system_image(target, brushes, text, system_image, rect);
+                draw_system_image(target, label_brush, text, system_image, rect);
             }
             Label::MainAndDirections { main, directions } => {
-                draw_text(target, &brushes.label, &text.main, main, rect);
+                draw_text(target, label_brush, &text.main, main, rect);
                 if let Some(top) = directions.top.as_deref() {
                     let small = RectF {
                         x: rect.x + rect.w * 0.5,
@@ -421,7 +597,7 @@ fn draw_label(
                         w: rect.w * 0.45,
                         h: rect.h * 0.4,
                     };
-                    draw_text(target, &brushes.label, &text.direction, top, small);
+                    draw_text(target, label_brush, &text.direction, top, small);
                 }
             }
             Label::None => {}
@@ -433,7 +609,7 @@ fn draw_label(
 /// `system_image` label.
 fn draw_system_image(
     target: &ID2D1HwndRenderTarget,
-    brushes: &Brushes,
+    label_brush: &ID2D1SolidColorBrush,
     text: &TextFormats,
     system_image: &str,
     rect: RectF,
@@ -448,7 +624,7 @@ fn draw_system_image(
         "character.cursor.ibeam" => (&text.main, "\u{21B6}"),
         _ => return,
     };
-    draw_text(target, &brushes.label, font, glyph, rect);
+    draw_text(target, label_brush, font, glyph, rect);
 }
 
 /// Label of a system key.

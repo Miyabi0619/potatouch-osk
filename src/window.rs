@@ -5,25 +5,33 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::{w, Error, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::{
     SetWindowFeedbackSetting, FEEDBACK_GESTURE_PRESSANDTAP, FEEDBACK_PEN_BARRELVISUALIZATION,
     FEEDBACK_TOUCH_CONTACTVISUALIZATION, FEEDBACK_TOUCH_DOUBLETAP, FEEDBACK_TOUCH_PRESSANDHOLD,
     FEEDBACK_TOUCH_RIGHTTAP, FEEDBACK_TOUCH_TAP, FEEDBACK_TYPE,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::Pointer::GetPointerType;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, IsWindowVisible, RegisterClassW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, HWND_TOPMOST, MA_NOACTIVATE, PA_NOACTIVATE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    CreateWindowExW, DefWindowProcW, GetClientRect, GetMessageTime, GetSystemMetrics,
+    GetWindowRect, IsWindowVisible, RegisterClassW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, MA_NOACTIVATE, PA_NOACTIVATE, POINTER_INPUT_TYPE, PT_MOUSE,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_MOUSEACTIVATE, WM_PAINT, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERUP, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::action::{self, Output};
-use crate::layout::{self, Key, Layout};
+use crate::action::Output;
+use crate::compose::{Composer, DEFAULT_MULTITAP_TIMEOUT_MS};
+use crate::flick::{self, FlickDir};
+use crate::layout::{self, Key, Layout, Variation};
 use crate::render::Renderer;
 use crate::sender;
 
@@ -33,6 +41,21 @@ const CLASS_NAME: PCWSTR = w!("PotatouchKeyboard");
 
 /// Layout shown when the keyboard is first opened.
 const DEFAULT_LAYOUT: &str = "gboard_ja_flick";
+
+/// Window width in device-independent pixels (1 DIP = 1 px at 96 DPI).
+const WINDOW_WIDTH_DIP: i32 = 360;
+/// Height of the drag bar at the top of the window, in DIPs.
+const BAR_HEIGHT_DIP: i32 = 28;
+/// Height of the key area below the drag bar, in DIPs.
+const KEYS_HEIGHT_DIP: i32 = 260;
+/// Gap between the window and the work area edge at startup, in DIPs.
+const SCREEN_MARGIN_DIP: i32 = 16;
+/// The DPI Windows reports for 100% scaling.
+const BASE_DPI: u32 = 96;
+/// Pointer travel (in millimetres) before a press counts as a flick.
+const FLICK_THRESHOLD_MM: f32 = 3.0;
+/// Multi-tap (ガラケー打ち) is on until the user turns it off in the tray menu.
+const DEFAULT_MULTITAP: bool = true;
 
 /// Touch and pen feedback that the keyboard window turns off.
 const DISABLED_FEEDBACK: [FEEDBACK_TYPE; 7] = [
@@ -45,13 +68,34 @@ const DISABLED_FEEDBACK: [FEEDBACK_TYPE; 7] = [
     FEEDBACK_GESTURE_PRESSANDTAP,
 ];
 
+/// A pointer that is holding down a key.
+struct KeyPointer {
+    id: u32,
+    key: usize,
+    /// Screen position where the pointer went down.
+    down: POINT,
+    /// Flick direction at the last pointer update.
+    dir: FlickDir,
+}
+
+/// A drag of the window by its top bar.
+#[derive(Clone, Copy)]
+struct Drag {
+    id: u32,
+    /// Screen position of the pointer when the drag started.
+    pointer: POINT,
+    /// Window origin when the drag started.
+    origin: POINT,
+}
+
 /// Everything the window procedure needs, owned by the UI thread.
 struct App {
     layouts: Vec<Layout>,
     current: usize,
     renderer: Renderer,
-    /// Pointer id and the key index it is pressing.
-    pointers: Vec<(u32, usize)>,
+    composer: Composer,
+    pointers: Vec<KeyPointer>,
+    drag: Option<Drag>,
 }
 
 impl App {
@@ -65,7 +109,9 @@ impl App {
             layouts,
             current,
             renderer: Renderer::new(),
+            composer: Composer::new(DEFAULT_MULTITAP, DEFAULT_MULTITAP_TIMEOUT_MS),
             pointers: Vec::new(),
+            drag: None,
         }
     }
 }
@@ -85,7 +131,8 @@ pub(crate) unsafe fn create(instance: HINSTANCE) -> Result<HWND> {
         return Err(Error::from_thread());
     }
 
-    let (x, y, width, height) = work_area_bounds()?;
+    // No window yet, so the system DPI stands in for the window DPI.
+    let (x, y, width, height) = initial_bounds(nonzero_dpi(GetDpiForSystem()))?;
     let hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         CLASS_NAME,
@@ -116,10 +163,27 @@ pub(crate) fn toggle() {
     unsafe {
         if IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            // Hiding abandons any half-finished multi-tap and held keys.
+            APP.with(|app| {
+                let mut app = app.borrow_mut();
+                app.composer.reset();
+                app.pointers.clear();
+                app.drag = None;
+            });
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
+}
+
+/// Whether multi-tap (ガラケー打ち) is on.
+pub(crate) fn multitap() -> bool {
+    APP.with(|app| app.borrow().composer.multitap())
+}
+
+/// Turns multi-tap (ガラケー打ち) on or off.
+pub(crate) fn set_multitap(on: bool) {
+    APP.with(|app| app.borrow_mut().composer.set_multitap(on));
 }
 
 /// Turns off the touch and pen visual feedback for every feedback type.
@@ -132,8 +196,37 @@ unsafe fn disable_feedback(hwnd: HWND) {
     }
 }
 
-/// Returns the primary monitor work area and a bottom strip covering 40% of its height.
-fn work_area_bounds() -> Result<(i32, i32, i32, i32)> {
+/// Replaces a DPI of 0 (query failure) with the 100% scaling DPI.
+fn nonzero_dpi(dpi: u32) -> u32 {
+    if dpi == 0 {
+        BASE_DPI
+    } else {
+        dpi
+    }
+}
+
+/// DPI of the monitor `hwnd` is on.
+unsafe fn dpi_of(hwnd: HWND) -> u32 {
+    nonzero_dpi(GetDpiForWindow(hwnd))
+}
+
+/// Converts DIPs to pixels, rounding to nearest.
+fn scale(dip: i32, dpi: u32) -> i32 {
+    ((dip as i64 * dpi as i64 + (BASE_DPI / 2) as i64) / BASE_DPI as i64) as i32
+}
+
+/// Height of the drag bar in pixels.
+fn bar_height_px(dpi: u32) -> i32 {
+    scale(BAR_HEIGHT_DIP, dpi)
+}
+
+/// Keeps `[pos, pos + size)` inside `[lo, hi)`; `lo` wins when it does not fit.
+fn clamp_origin(pos: i32, size: i32, lo: i32, hi: i32) -> i32 {
+    pos.min(hi - size).max(lo)
+}
+
+/// Bottom-right corner of the primary work area, with a margin.
+fn initial_bounds(dpi: u32) -> Result<(i32, i32, i32, i32)> {
     let mut work = RECT::default();
     unsafe {
         SystemParametersInfoW(
@@ -144,24 +237,95 @@ fn work_area_bounds() -> Result<(i32, i32, i32, i32)> {
         )?;
     }
 
-    let width = work.right - work.left;
-    let height = (work.bottom - work.top) * 2 / 5;
-    Ok((work.left, work.bottom - height, width, height))
+    let width = scale(WINDOW_WIDTH_DIP, dpi);
+    let height = scale(BAR_HEIGHT_DIP + KEYS_HEIGHT_DIP, dpi);
+    let margin = scale(SCREEN_MARGIN_DIP, dpi);
+    let x = clamp_origin(work.right - margin - width, width, work.left, work.right);
+    let y = clamp_origin(work.bottom - margin - height, height, work.top, work.bottom);
+    Ok((x, y, width, height))
 }
 
-/// Moves the window back onto the work area's bottom strip.
-unsafe fn reposition(hwnd: HWND) {
-    if let Ok((x, y, width, height)) = work_area_bounds() {
+/// Moves the window back inside the work area of the monitor it is on,
+/// keeping its size.
+unsafe fn clamp_to_work_area(hwnd: HWND) {
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut window = RECT::default();
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut window).is_err() {
+        return;
+    }
+
+    let work = info.rcWork;
+    let x = clamp_origin(
+        window.left,
+        window.right - window.left,
+        work.left,
+        work.right,
+    );
+    let y = clamp_origin(
+        window.top,
+        window.bottom - window.top,
+        work.top,
+        work.bottom,
+    );
+    if (x, y) != (window.left, window.top) {
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
+            None,
             x,
             y,
-            width,
-            height,
-            SWP_NOACTIVATE,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
         );
     }
+}
+
+/// Moves the window to `(x, y)`, clamped to the virtual screen.
+unsafe fn move_window(hwnd: HWND, x: i32, y: i32) {
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return;
+    }
+
+    let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let right = left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let bottom = top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    let x = clamp_origin(x, window.right - window.left, left, right);
+    let y = clamp_origin(y, window.bottom - window.top, top, bottom);
+    if (x, y) != (window.left, window.top) {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+}
+
+/// Moves and resizes the window to the rectangle Windows suggests for a new DPI.
+unsafe fn apply_suggested_rect(hwnd: HWND, lparam: LPARAM) {
+    let suggested = lparam.0 as *const RECT;
+    if suggested.is_null() {
+        return;
+    }
+    let rect = *suggested;
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    );
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -177,13 +341,19 @@ unsafe extern "system" fn wnd_proc(
             pointer_down(hwnd, wparam, lparam);
             LRESULT(0)
         }
+        WM_POINTERUPDATE => {
+            pointer_update(hwnd, wparam, lparam);
+            LRESULT(0)
+        }
         WM_POINTERUP => {
-            pointer_up(hwnd, pointer_id(wparam));
+            pointer_up(hwnd, wparam, lparam);
             LRESULT(0)
         }
         WM_POINTERCAPTURECHANGED => {
             // Like the other pointer messages, the id is in `wparam`.
-            let _ = remove_pointer(pointer_id(wparam));
+            let id = pointer_id(wparam);
+            let _ = remove_pointer(id);
+            end_drag(id);
             invalidate(hwnd);
             LRESULT(0)
         }
@@ -196,12 +366,16 @@ unsafe extern "system" fn wnd_proc(
             resize(loword(lparam), hiword(lparam));
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            reposition(hwnd);
+        WM_DPICHANGED => {
+            apply_suggested_rect(hwnd, lparam);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            clamp_to_work_area(hwnd);
             LRESULT(0)
         }
         WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETWORKAREA.0 => {
-            reposition(hwnd);
+            clamp_to_work_area(hwnd);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -228,12 +402,38 @@ fn signed_word(value: isize) -> i32 {
     (value & 0xFFFF) as u16 as i16 as i32
 }
 
-/// Adds a pointer press after hit-testing the current layout.
-unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
-    let mut point = POINT {
+/// Screen position carried by a pointer message's `lparam`.
+fn screen_point(lparam: LPARAM) -> POINT {
+    POINT {
         x: signed_word(lparam.0),
         y: signed_word(lparam.0 >> 16),
-    };
+    }
+}
+
+/// Mouse pointers get explicit capture so a flick or drag that leaves the
+/// window still ends with a pointer-up. Touch and pen are captured implicitly.
+unsafe fn capture_if_mouse(hwnd: HWND, id: u32) {
+    let mut kind = POINTER_INPUT_TYPE(0);
+    if GetPointerType(id, &mut kind).is_ok() && kind == PT_MOUSE {
+        let _ = SetCapture(hwnd);
+    }
+}
+
+/// Releases mouse capture once no pointer is held any more.
+unsafe fn release_capture_if_idle(hwnd: HWND) {
+    let idle = APP.with(|app| {
+        let app = app.borrow();
+        app.pointers.is_empty() && app.drag.is_none()
+    });
+    if idle && GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
+}
+
+/// Starts a window drag (pointer on the top bar) or a key press.
+unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let screen = screen_point(lparam);
+    let mut point = screen;
     if !ScreenToClient(hwnd, &mut point).as_bool() {
         return;
     }
@@ -243,77 +443,184 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     let width = (client.right - client.left) as f32;
-    let height = (client.bottom - client.top) as f32;
+    let bar = bar_height_px(dpi_of(hwnd));
+    let keys_height = (client.bottom - client.top - bar) as f32;
 
     let id = pointer_id(wparam);
+    if point.y < bar {
+        start_drag(hwnd, id, screen);
+        return;
+    }
+
     let hit = APP.with(|app| {
         let app = app.borrow();
         let layout = &app.layouts[app.current];
-        layout::hit_test(layout, point.x as f32, point.y as f32, width, height)
+        layout::hit_test(
+            layout,
+            point.x as f32,
+            (point.y - bar) as f32,
+            width,
+            keys_height,
+        )
     });
-    let Some(key_index) = hit else {
+    let Some(key) = hit else {
         return;
     };
 
     APP.with(|app| {
-        let mut app = app.borrow_mut();
-        app.pointers.push((id, key_index));
+        app.borrow_mut().pointers.push(KeyPointer {
+            id,
+            key,
+            down: screen,
+            dir: FlickDir::Center,
+        });
     });
+    capture_if_mouse(hwnd, id);
     invalidate(hwnd);
 }
 
-/// Removes a pointer press. Returns the key index it held, if any.
-fn remove_pointer(id: u32) -> Option<usize> {
+/// Begins dragging the window with pointer `id` at `screen`.
+unsafe fn start_drag(hwnd: HWND, id: u32, screen: POINT) {
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return;
+    }
+
+    let started = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if app.drag.is_some() {
+            return false;
+        }
+        app.drag = Some(Drag {
+            id,
+            pointer: screen,
+            origin: POINT {
+                x: window.left,
+                y: window.top,
+            },
+        });
+        true
+    });
+    if started {
+        capture_if_mouse(hwnd, id);
+    }
+}
+
+/// Ends the drag held by pointer `id`, if any.
+fn end_drag(id: u32) -> bool {
     APP.with(|app| {
         let mut app = app.borrow_mut();
-        let position = app
-            .pointers
-            .iter()
-            .position(|(pointer, _)| *pointer == id)?;
-        Some(app.pointers.remove(position).1)
+        if app.drag.is_some_and(|drag| drag.id == id) {
+            app.drag = None;
+            true
+        } else {
+            false
+        }
     })
 }
 
-/// Releases a pointer: plans the pressed key's actions and applies them.
-unsafe fn pointer_up(hwnd: HWND, id: u32) {
-    let Some(key_index) = remove_pointer(id) else {
+/// Moves the window while dragging, or updates the flick direction of a held key.
+unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let id = pointer_id(wparam);
+    let screen = screen_point(lparam);
+
+    let dragged = APP.with(|app| {
+        app.borrow().drag.filter(|drag| drag.id == id).map(|drag| {
+            (
+                drag.origin.x + screen.x - drag.pointer.x,
+                drag.origin.y + screen.y - drag.pointer.y,
+            )
+        })
+    });
+    if let Some((x, y)) = dragged {
+        // The borrow is released: SetWindowPos may re-enter the window procedure.
+        move_window(hwnd, x, y);
+        return;
+    }
+
+    let threshold = flick::mm_to_px(FLICK_THRESHOLD_MM, dpi_of(hwnd));
+    let changed = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let Some(pointer) = app.pointers.iter_mut().find(|pointer| pointer.id == id) else {
+            return false;
+        };
+        let dir = flick_dir(pointer.down, screen, threshold);
+        if dir == pointer.dir {
+            return false;
+        }
+        pointer.dir = dir;
+        true
+    });
+    if changed {
+        invalidate(hwnd);
+    }
+}
+
+/// Flick direction of a movement from `down` to `now`.
+fn flick_dir(down: POINT, now: POINT, threshold: f32) -> FlickDir {
+    flick::direction((now.x - down.x) as f32, (now.y - down.y) as f32, threshold)
+}
+
+/// Removes a key press. Returns it, if the pointer held one.
+fn remove_pointer(id: u32) -> Option<KeyPointer> {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let position = app.pointers.iter().position(|pointer| pointer.id == id)?;
+        Some(app.pointers.remove(position))
+    })
+}
+
+/// Releases a pointer: ends a drag, or turns the held key into outputs.
+unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let id = pointer_id(wparam);
+    if end_drag(id) {
+        release_capture_if_idle(hwnd);
+        return;
+    }
+
+    let Some(pointer) = remove_pointer(id) else {
         return;
     };
 
+    let dir = flick_dir(
+        pointer.down,
+        screen_point(lparam),
+        flick::mm_to_px(FLICK_THRESHOLD_MM, dpi_of(hwnd)),
+    );
+    let now_ms = GetMessageTime() as u32;
     let outputs = APP.with(|app| {
-        let app = app.borrow();
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
         let layout = &app.layouts[app.current];
-        match layout.interface.keys.get(key_index).map(|entry| &entry.key) {
-            Some(Key::Custom(custom)) => custom
-                .press_actions
-                .iter()
-                .flat_map(|action| action::plan_action(action, &layout.language))
-                .collect(),
-            Some(Key::System(system)) => action::plan_system(system, &layout.language),
-            None => Vec::new(),
-        }
+        app.composer.press(layout, pointer.key, dir, now_ms)
     });
 
+    // The borrow is released: emitting input must not run under it.
     for output in outputs {
         match output {
             Output::SwitchTab(identifier) => switch_tab(&identifier),
             other => sender::emit(&other),
         }
     }
+    release_capture_if_idle(hwnd);
     invalidate(hwnd);
 }
 
 /// Switches to the layout with `identifier` when it exists.
 fn switch_tab(identifier: &str) {
-    let target = APP.with(|app| {
-        let app = app.borrow();
-        app.layouts
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let target = app
+            .layouts
             .iter()
-            .position(|layout| layout.identifier == identifier)
+            .position(|layout| layout.identifier == identifier);
+        if let Some(index) = target {
+            app.current = index;
+            app.composer.reset();
+            // Held keys refer to the old layout.
+            app.pointers.clear();
+        }
     });
-    if let Some(index) = target {
-        APP.with(|app| app.borrow_mut().current = index);
-    }
 }
 
 /// Asks for a repaint without polling.
@@ -326,17 +633,35 @@ fn resize(width: u32, height: u32) {
     APP.with(|app| app.borrow_mut().renderer.resize(width, height));
 }
 
-/// Paints the pressed keys of the current layout.
+/// The first held key that has flick variations, with its flick direction.
+fn active_guide(app: &App) -> Option<(usize, FlickDir)> {
+    let layout = &app.layouts[app.current];
+    app.pointers.iter().find_map(|pointer| {
+        let entry = layout.interface.keys.get(pointer.key)?;
+        let Key::Custom(custom) = &entry.key else {
+            return None;
+        };
+        custom
+            .variations
+            .iter()
+            .any(|variation| matches!(variation, Variation::Flick { .. }))
+            .then_some((pointer.key, pointer.dir))
+    })
+}
+
+/// Paints the current layout with its pressed keys and flick guide.
 unsafe fn paint(hwnd: HWND) {
     let mut paint_struct = PAINTSTRUCT::default();
     let _hdc = BeginPaint(hwnd, &mut paint_struct);
 
+    let bar_height = bar_height_px(dpi_of(hwnd)) as f32;
     APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = &mut *app;
-        let pressed: Vec<usize> = app.pointers.iter().map(|(_, index)| *index).collect();
+        let pressed: Vec<usize> = app.pointers.iter().map(|pointer| pointer.key).collect();
+        let guide = active_guide(app);
         let layout = &app.layouts[app.current];
-        app.renderer.draw(hwnd, layout, &pressed);
+        app.renderer.draw(hwnd, layout, &pressed, guide, bar_height);
     });
 
     let _ = EndPaint(hwnd, &paint_struct);
