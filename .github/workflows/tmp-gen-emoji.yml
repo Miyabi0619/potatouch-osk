@@ -1,0 +1,14 @@
+name: tmp-gen-emoji
+on:
+  push:
+    branches: [feat/emoji-panel]
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/gen_emoji.py
+      - run: |
+          sha256sum src/emoji_data.rs
+          gzip -9c src/emoji_data.rs | base64 -w 0 > b64.txt
+          echo "B64-BEGIN"; fold -w 4000 b64.txt; echo; echo "B64-END"
