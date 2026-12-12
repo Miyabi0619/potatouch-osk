@@ -12,6 +12,16 @@ const VK_LEFT: u16 = 0x25;
 const VK_RIGHT: u16 = 0x27;
 /// `VK_OEM_MINUS` ('-' on a JIS/ANSI keyboard).
 const VK_OEM_MINUS: u16 = 0xBD;
+/// `VK_OEM_COMMA` (',' on a JIS/ANSI keyboard).
+const VK_OEM_COMMA: u16 = 0xBC;
+/// `VK_OEM_PERIOD` ('.' on a JIS/ANSI keyboard).
+const VK_OEM_PERIOD: u16 = 0xBE;
+/// `VK_OEM_2` ('/' unshifted, '?' shifted on a JIS/ANSI keyboard).
+const VK_OEM_2: u16 = 0xBF;
+/// `VK_SHIFT` (left shift).
+const VK_SHIFT: u16 = 0x10;
+/// `VK_1` ('1' unshifted, '!' shifted).
+const VK_1: u16 = 0x31;
 
 /// No modifier flags.
 const NO_FLAGS: KEYBD_EVENT_FLAGS = KEYBD_EVENT_FLAGS(0);
@@ -67,12 +77,30 @@ pub fn build_inputs(output: &Output) -> Vec<INPUT> {
         Output::Romaji(s) => {
             for c in s.chars() {
                 let vk = match c {
-                    'a'..='z' => 0x41 + (c as u16 - 'a' as u16),
-                    '-' => VK_OEM_MINUS,
-                    _ => continue,
+                    'a'..='z' => Some(0x41 + (c as u16 - 'a' as u16)),
+                    '-' => Some(VK_OEM_MINUS),
+                    ',' => Some(VK_OEM_COMMA),
+                    '.' => Some(VK_OEM_PERIOD),
+                    '/' => Some(VK_OEM_2),
+                    _ => None,
                 };
-                inputs.push(key_input(vk, NO_FLAGS));
-                inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+                if let Some(vk) = vk {
+                    inputs.push(key_input(vk, NO_FLAGS));
+                    inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+                    continue;
+                }
+                // Shifted symbols: hold Shift around the base key.
+                let shifted_vk = match c {
+                    '?' => Some(VK_OEM_2),
+                    '!' => Some(VK_1),
+                    _ => None,
+                };
+                if let Some(vk) = shifted_vk {
+                    inputs.push(key_input(VK_SHIFT, NO_FLAGS));
+                    inputs.push(key_input(vk, NO_FLAGS));
+                    inputs.push(key_input(vk, KEYEVENTF_KEYUP));
+                    inputs.push(key_input(VK_SHIFT, KEYEVENTF_KEYUP));
+                }
             }
         }
         Output::Unicode(s) => {
@@ -120,6 +148,46 @@ mod tests {
         assert!(key_of(&inputs[1]).dwFlags.contains(KEYEVENTF_KEYUP));
         assert!(!key_of(&inputs[2]).dwFlags.contains(KEYEVENTF_KEYUP));
         assert!(key_of(&inputs[3]).dwFlags.contains(KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn romaji_maps_question_mark_to_shifted_slash() {
+        let inputs = build_inputs(&Output::Romaji("?".to_string()));
+        assert_eq!(inputs.len(), 4);
+        let expected = [
+            (VK_SHIFT, false),
+            (VK_OEM_2, false),
+            (VK_OEM_2, true),
+            (VK_SHIFT, true),
+        ];
+        for (input, (vk, is_up)) in inputs.iter().zip(expected) {
+            let ki = key_of(input);
+            assert_eq!(ki.wVk.0, vk);
+            assert_eq!(ki.dwFlags.contains(KEYEVENTF_KEYUP), is_up);
+        }
+    }
+
+    #[test]
+    fn romaji_maps_comma_to_oem_comma() {
+        let inputs = build_inputs(&Output::Romaji(",".to_string()));
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(key_of(&inputs[0]).wVk.0, VK_OEM_COMMA);
+        assert!(!key_of(&inputs[0]).dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(key_of(&inputs[1]).wVk.0, VK_OEM_COMMA);
+        assert!(key_of(&inputs[1]).dwFlags.contains(KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn romaji_maps_exclamation_to_shifted_one() {
+        let inputs = build_inputs(&Output::Romaji("!".to_string()));
+        assert_eq!(inputs.len(), 4);
+        let vks: Vec<u16> = inputs.iter().map(|i| key_of(i).wVk.0).collect();
+        assert_eq!(vks, vec![VK_SHIFT, VK_1, VK_1, VK_SHIFT]);
+        let flags: Vec<bool> = inputs
+            .iter()
+            .map(|i| key_of(i).dwFlags.contains(KEYEVENTF_KEYUP))
+            .collect();
+        assert_eq!(flags, vec![false, false, true, true]);
     }
 
     #[test]

@@ -4,6 +4,8 @@
 #![allow(clippy::large_enum_variant)]
 
 mod action;
+mod compose;
+mod flick;
 mod layout;
 mod render;
 mod romaji;
