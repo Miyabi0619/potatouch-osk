@@ -6,6 +6,7 @@
 //! schedules timers or polls; `WM_PAINT` simply calls [`Renderer::draw`].
 
 use windows::core::{w, Result, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -21,7 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -44,6 +45,10 @@ const MAIN_SCALE: f32 = 0.4;
 const DIRECTION_SCALE: f32 = 0.22;
 /// Text formats are rebuilt when the key height moves by more than this.
 const SIZE_EPSILON: f32 = 0.5;
+/// A label may use at most this fraction of its key width before it shrinks.
+const LABEL_FIT_RATIO: f32 = 0.85;
+/// Generous layout width used only to measure a label's natural width.
+const MEASURE_WIDTH: f32 = 4096.0;
 
 /// Font for key labels.
 const TEXT_FONT: PCWSTR = w!("Yu Gothic UI");
@@ -265,10 +270,11 @@ impl Renderer {
         popup: Option<PopupView>,
         frame: Frame,
     ) -> bool {
-        let (Some(target), Some(brushes), Some(text)) = (
+        let (Some(target), Some(brushes), Some(text), Some(dwrite)) = (
             self.target.as_ref(),
             self.brushes.as_ref(),
             self.text.as_ref(),
+            self.dwrite.as_ref(),
         ) else {
             return false;
         };
@@ -287,15 +293,23 @@ impl Renderer {
 
             let brush = key_brush(brushes, entry, pressed.contains(&index));
             fill_rounded(target, brush, rect);
-            draw_label(target, &brushes.label, text, &layout.language, entry, rect);
+            draw_label(
+                target,
+                &brushes.label,
+                text,
+                dwrite,
+                &layout.language,
+                entry,
+                rect,
+            );
         }
 
-        if let Some((index, dir)) = guide {
-            draw_guide(target, brushes, text, layout, index, dir, frame);
+        if let Some(guide) = guide {
+            draw_guide(target, brushes, text, dwrite, layout, guide, frame);
         }
 
         if let Some(popup) = popup {
-            draw_popup(target, brushes, text, layout, popup, frame);
+            draw_popup(target, brushes, text, dwrite, layout, popup, frame);
         }
 
         match unsafe { target.EndDraw(None, None) } {
@@ -373,11 +387,12 @@ fn draw_guide(
     target: &ID2D1HwndRenderTarget,
     brushes: &Brushes,
     text: &TextFormats,
+    dwrite: &IDWriteFactory,
     layout: &Layout,
-    index: usize,
-    dir: FlickDir,
+    guide: (usize, FlickDir),
     frame: Frame,
 ) {
+    let (index, dir) = guide;
     let (Some(entry), Some(rect)) = (
         layout.interface.keys.get(index),
         key_cell(layout, index, frame),
@@ -425,6 +440,7 @@ fn draw_guide(
         target,
         &brushes.dark,
         text,
+        dwrite,
         &layout.language,
         entry,
         key_rect,
@@ -438,7 +454,7 @@ fn draw_guide(
             (&brushes.pressed, &brushes.label)
         };
         fill_rounded(target, fill, boxed);
-        draw_text(target, label_brush, &text.main, label, boxed);
+        draw_text(dwrite, target, label_brush, &text.main, label, boxed);
     }
 }
 
@@ -448,6 +464,7 @@ fn draw_popup(
     target: &ID2D1HwndRenderTarget,
     brushes: &Brushes,
     text: &TextFormats,
+    dwrite: &IDWriteFactory,
     layout: &Layout,
     popup: PopupView,
     frame: Frame,
@@ -485,7 +502,7 @@ fn draw_popup(
             (&brushes.pressed, &brushes.label)
         };
         fill_rounded(target, fill, boxed);
-        draw_text(target, label_brush, &text.main, label, boxed);
+        draw_text(dwrite, target, label_brush, &text.main, label, boxed);
     }
 }
 
@@ -654,6 +671,7 @@ fn draw_label(
     target: &ID2D1HwndRenderTarget,
     label_brush: &ID2D1SolidColorBrush,
     text: &TextFormats,
+    dwrite: &IDWriteFactory,
     language: &str,
     entry: &KeyEntry,
     rect: RectF,
@@ -661,6 +679,7 @@ fn draw_label(
     match &entry.key {
         Key::System(system) => {
             draw_text(
+                dwrite,
                 target,
                 label_brush,
                 &text.main,
@@ -670,13 +689,13 @@ fn draw_label(
         }
         Key::Custom(custom) => match &custom.design.label {
             Label::Text { text: label } => {
-                draw_text(target, label_brush, &text.main, label, rect);
+                draw_text(dwrite, target, label_brush, &text.main, label, rect);
             }
             Label::SystemImage { system_image } => {
-                draw_system_image(target, label_brush, text, system_image, rect);
+                draw_system_image(dwrite, target, label_brush, text, system_image, rect);
             }
             Label::MainAndDirections { main, directions } => {
-                draw_text(target, label_brush, &text.main, main, rect);
+                draw_text(dwrite, target, label_brush, &text.main, main, rect);
                 if let Some(top) = directions.top.as_deref() {
                     let small = RectF {
                         x: rect.x + rect.w * 0.5,
@@ -684,7 +703,7 @@ fn draw_label(
                         w: rect.w * 0.45,
                         h: rect.h * 0.4,
                     };
-                    draw_text(target, label_brush, &text.direction, top, small);
+                    draw_text(dwrite, target, label_brush, &text.direction, top, small);
                 }
             }
             Label::None => {}
@@ -695,6 +714,7 @@ fn draw_label(
 /// Draws a Segoe Fluent Icons glyph (or a text-font fallback) for a
 /// `system_image` label.
 fn draw_system_image(
+    dwrite: &IDWriteFactory,
     target: &ID2D1HwndRenderTarget,
     label_brush: &ID2D1SolidColorBrush,
     text: &TextFormats,
@@ -711,7 +731,7 @@ fn draw_system_image(
         "character.cursor.ibeam" => (&text.main, "\u{21B6}"),
         _ => return,
     };
-    draw_text(target, label_brush, font, glyph, rect);
+    draw_text(dwrite, target, label_brush, font, glyph, rect);
 }
 
 /// Label of a system key.
@@ -731,8 +751,10 @@ fn system_label(key: &SystemKey, language: &str) -> &'static str {
     }
 }
 
-/// Draws a single line of text centred in `rect`.
+/// Draws a single line of text centred in `rect`, shrinking it when its
+/// natural width would overflow 85% of the rectangle.
 fn draw_text(
+    dwrite: &IDWriteFactory,
     target: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
     format: &IDWriteTextFormat,
@@ -752,17 +774,81 @@ fn draw_text(
     if len == 0 {
         return;
     }
+    let text = &buffer[..len];
+    let layout_rect = to_rect(rect);
+    let scale = fit_scale(dwrite, format, text, rect);
 
-    let layout = to_rect(rect);
+    if scale >= 1.0 {
+        unsafe {
+            target.DrawText(
+                text,
+                format,
+                &layout_rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        return;
+    }
+
+    // Scale around the rectangle centre, then put the old transform back.
+    let mut previous = Matrix3x2::identity();
     unsafe {
+        target.GetTransform(&mut previous);
+    }
+    let center_x = rect.x + rect.w * 0.5;
+    let center_y = rect.y + rect.h * 0.5;
+    let transform = Matrix3x2 {
+        m11: scale,
+        m12: 0.0,
+        m21: 0.0,
+        m22: scale,
+        m31: center_x * (1.0 - scale),
+        m32: center_y * (1.0 - scale),
+    };
+    unsafe {
+        target.SetTransform(&transform);
         target.DrawText(
-            &buffer[..len],
+            text,
             format,
-            &layout,
+            &layout_rect,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+        target.SetTransform(&previous);
+    }
+}
+
+/// Scale needed to keep `text` inside `rect`, or 1.0 when it already fits
+/// (or cannot be measured).
+fn fit_scale(
+    dwrite: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+    text: &[u16],
+    rect: RectF,
+) -> f32 {
+    let limit = rect.w * LABEL_FIT_RATIO;
+    if limit <= 0.0 || rect.h <= 0.0 {
+        return 1.0;
+    }
+
+    let layout =
+        match unsafe { dwrite.CreateTextLayout(text, format, MEASURE_WIDTH, MEASURE_WIDTH) } {
+            Ok(layout) => layout,
+            Err(_) => return 1.0,
+        };
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+        return 1.0;
+    }
+
+    let width = metrics.widthIncludingTrailingWhitespace;
+    if width <= limit || width <= 0.0 {
+        1.0
+    } else {
+        limit / width
     }
 }
 

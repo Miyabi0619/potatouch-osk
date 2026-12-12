@@ -5,13 +5,17 @@
 
 mod action;
 mod compose;
+mod config;
 mod flick;
+mod fullkb;
 mod ime;
 mod layout;
 mod longpress;
 mod render;
 mod romaji;
 mod sender;
+mod settings;
+mod startup;
 mod tray;
 mod window;
 
@@ -24,7 +28,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::Pointer::EnableMouseInPointer;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    DispatchMessageW, GetMessageW, IsDialogMessageW, TranslateMessage, MSG,
 };
 
 fn main() -> Result<()> {
@@ -60,6 +64,11 @@ fn main() -> Result<()> {
             }
             if !result.as_bool() {
                 break;
+            }
+            // Tab / Enter / Esc inside the settings window (when it is open).
+            let dialog = settings::hwnd();
+            if !dialog.is_invalid() && IsDialogMessageW(dialog, &message).as_bool() {
+                continue;
             }
             let _ = TranslateMessage(&message);
             let _ = DispatchMessageW(&message);

@@ -7,7 +7,7 @@ use crate::action::{plan_action, Output};
 use crate::flick::FlickDir;
 use crate::layout::{Action, CustomKey, Key, RectF, Variation};
 
-/// Hold time before a long press fires ("normal" duration).
+/// Default hold time before a long press fires (configurable).
 pub const LONGPRESS_START_MS: u32 = 400;
 /// Interval between repeats while a repeating key stays held.
 pub const LONGPRESS_REPEAT_MS: u32 = 60;
@@ -82,12 +82,13 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// Starts tracking a key pressed at `now`. Keys without a long press get
-    /// no deadline, so they never arm a timer.
-    pub fn new(kind: &Kind, now: u32) -> Self {
+    /// Starts tracking a key pressed at `now` whose long press fires after
+    /// `start_ms`. Keys without a long press get no deadline, so they never
+    /// arm a timer.
+    pub fn new(kind: &Kind, now: u32, start_ms: u32) -> Self {
         let due = match kind {
             Kind::None => None,
-            _ => Some(now.wrapping_add(LONGPRESS_START_MS)),
+            _ => Some(now.wrapping_add(start_ms)),
         };
         Self {
             fired: false,
@@ -421,12 +422,18 @@ mod tests {
 
     #[test]
     fn keys_without_long_press_get_no_deadline() {
-        let hold = Hold::new(&Kind::None, 1000);
+        let hold = Hold::new(&Kind::None, 1000, LONGPRESS_START_MS);
         assert_eq!(hold.due, None);
         assert_eq!(
-            Hold::new(&Kind::CursorBar, 1000).due,
+            Hold::new(&Kind::CursorBar, 1000, LONGPRESS_START_MS).due,
             Some(1000 + LONGPRESS_START_MS)
         );
+    }
+
+    #[test]
+    fn start_time_is_configurable() {
+        let hold = Hold::new(&Kind::CursorBar, 1000, 650);
+        assert_eq!(hold.due, Some(1650));
     }
 
     const REPEAT: [Action; 1] = [Action::Delete { count: 1 }];
@@ -441,7 +448,7 @@ mod tests {
     #[test]
     fn start_timer_not_due_does_nothing() {
         let kind = repeat_kind();
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
         let fire = on_due(&mut hold, &kind, FlickDir::Center, LONGPRESS_START_MS - 1);
         assert_eq!(fire, Fire::Nothing);
         assert!(!hold.fired);
@@ -451,7 +458,7 @@ mod tests {
     #[test]
     fn repeat_key_runs_at_start_then_every_interval() {
         let kind = repeat_kind();
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
 
         let first = on_due(&mut hold, &kind, FlickDir::Center, LONGPRESS_START_MS);
         assert_eq!(
@@ -485,7 +492,7 @@ mod tests {
             start: &start,
             repeat: &[],
         };
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
         let fire = on_due(&mut hold, &kind, FlickDir::Center, LONGPRESS_START_MS);
         assert_eq!(
             fire,
@@ -501,7 +508,7 @@ mod tests {
     #[test]
     fn flicked_key_ignores_the_long_press() {
         let kind = repeat_kind();
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
         let fire = on_due(&mut hold, &kind, FlickDir::Right, LONGPRESS_START_MS);
         assert_eq!(fire, Fire::Nothing);
         assert!(!hold.fired);
@@ -512,7 +519,7 @@ mod tests {
     #[test]
     fn release_after_fire_does_not_press() {
         let kind = repeat_kind();
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
         assert_eq!(on_release(&hold, &kind), Release::Press);
         on_due(&mut hold, &kind, FlickDir::Center, LONGPRESS_START_MS);
         assert_eq!(on_release(&hold, &kind), Release::Nothing);
@@ -523,7 +530,7 @@ mod tests {
         let upper = layout("gboard_en_upper");
         let key = key_with_label(&upper, ",");
         let kind = classify(&key);
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
         assert_eq!(on_release(&hold, &kind), Release::Press);
 
         let fire = on_due(&mut hold, &kind, FlickDir::Center, LONGPRESS_START_MS);
@@ -540,7 +547,7 @@ mod tests {
     #[test]
     fn cursor_bar_fires_once_and_release_emits_nothing() {
         let kind = Kind::CursorBar;
-        let mut hold = Hold::new(&kind, 0);
+        let mut hold = Hold::new(&kind, 0, LONGPRESS_START_MS);
         hold.cursor_steps = 5;
         let fire = on_due(&mut hold, &kind, FlickDir::Center, LONGPRESS_START_MS);
         assert_eq!(fire, Fire::StartCursorBar);

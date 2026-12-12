@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::{w, Error, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Controls::{
@@ -22,21 +22,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsWindowVisible, KillTimer, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, MA_NOACTIVATE, PA_NOACTIVATE, POINTER_INPUT_TYPE, PT_MOUSE,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_PAINT, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED,
+    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::action::Output;
-use crate::compose::{Composer, DEFAULT_MULTITAP_TIMEOUT_MS};
+use crate::compose::Composer;
+use crate::config::Config;
 use crate::flick::{self, FlickDir};
 use crate::ime;
 use crate::layout::{self, Key, Layout, Variation};
 use crate::longpress::{self, Fire, Hold, Kind, Release};
 use crate::render::{PopupView, Renderer};
 use crate::sender;
+use crate::startup;
 
 static KEYBOARD_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -45,7 +47,8 @@ const CLASS_NAME: PCWSTR = w!("PotatouchKeyboard");
 /// Layout shown when the keyboard is first opened.
 const DEFAULT_LAYOUT: &str = "gboard_ja_flick";
 
-/// Window width in device-independent pixels (1 DIP = 1 px at 96 DPI).
+/// Window width at 100% scale in device-independent pixels (1 DIP = 1 px at
+/// 96 DPI).
 const WINDOW_WIDTH_DIP: i32 = 360;
 /// Height of the drag bar at the top of the window, in DIPs.
 const BAR_HEIGHT_DIP: i32 = 28;
@@ -55,13 +58,16 @@ const KEYS_HEIGHT_DIP: i32 = 260;
 const SCREEN_MARGIN_DIP: i32 = 16;
 /// The DPI Windows reports for 100% scaling.
 const BASE_DPI: u32 = 96;
-/// Pointer travel (in millimetres) before a press counts as a flick.
-const FLICK_THRESHOLD_MM: f32 = 3.0;
+/// A window scale of 100 percent.
+const FULL_SCALE_PERCENT: i64 = 100;
 /// Id of the one timer that drives long presses. It exists only while a held
 /// key still has something scheduled.
 const LONGPRESS_TIMER_ID: usize = 1;
-/// Multi-tap (ガラケー打ち) is on until the user turns it off in the tray menu.
-const DEFAULT_MULTITAP: bool = true;
+/// Tabs that only exist while shift is active; they are remembered as the
+/// plain lower-case tab so the next launch does not start in upper case.
+const TRANSIENT_TABS: [&str; 2] = ["gboard_en_upper", "gboard_en_caps"];
+/// The tab that stands in for [`TRANSIENT_TABS`].
+const TRANSIENT_TAB_BASE: &str = "gboard_en_lower";
 
 /// Touch and pen feedback that the keyboard window turns off.
 const DISABLED_FEEDBACK: [FEEDBACK_TYPE; 7] = [
@@ -114,23 +120,40 @@ struct App {
     drag: Option<Drag>,
     /// Whether the long-press timer currently exists.
     timer_armed: bool,
+    /// User settings and the state restored on the next launch.
+    config: Config,
+    /// `config` changed since it was last written to disk.
+    config_dirty: bool,
 }
 
 impl App {
     fn new() -> Self {
+        let mut config = Config::load();
+        // The registry is the truth for "start with Windows".
+        config.startup = startup::is_enabled();
+
         let layouts = layout::builtin();
-        let current = layouts
-            .iter()
-            .position(|layout| layout.identifier == DEFAULT_LAYOUT)
+        let find = |identifier: &str| {
+            layouts
+                .iter()
+                .position(|layout| layout.identifier == identifier)
+        };
+        let current = config
+            .last_tab
+            .as_deref()
+            .and_then(find)
+            .or_else(|| find(DEFAULT_LAYOUT))
             .unwrap_or(0);
         Self {
+            composer: Composer::new(config.multitap, config.multitap_timeout_ms),
             layouts,
             current,
             renderer: Renderer::new(),
-            composer: Composer::new(DEFAULT_MULTITAP, DEFAULT_MULTITAP_TIMEOUT_MS),
             pointers: Vec::new(),
             drag: None,
             timer_armed: false,
+            config,
+            config_dirty: false,
         }
     }
 }
@@ -150,8 +173,11 @@ pub(crate) unsafe fn create(instance: HINSTANCE) -> Result<HWND> {
         return Err(Error::from_thread());
     }
 
+    // Load the settings before the first window message can need them.
+    let config = APP.with(|app| app.borrow().config.clone());
+
     // No window yet, so the system DPI stands in for the window DPI.
-    let (x, y, width, height) = initial_bounds(nonzero_dpi(GetDpiForSystem()))?;
+    let (x, y, width, height) = initial_bounds(nonzero_dpi(GetDpiForSystem()), &config)?;
     let hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         CLASS_NAME,
@@ -169,12 +195,15 @@ pub(crate) unsafe fn create(instance: HINSTANCE) -> Result<HWND> {
 
     KEYBOARD_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     disable_feedback(hwnd);
+    // The window may have opened on a monitor whose DPI differs from the
+    // system DPI used above.
+    apply_size(hwnd);
     Ok(hwnd)
 }
 
 /// Toggles the keyboard window between visible and hidden without taking focus.
 pub(crate) fn toggle() {
-    let hwnd = HWND(KEYBOARD_HWND.load(Ordering::Relaxed) as *mut c_void);
+    let hwnd = keyboard_hwnd();
     if hwnd.is_invalid() {
         return;
     }
@@ -190,6 +219,7 @@ pub(crate) fn toggle() {
                 app.drag = None;
             });
             rearm_timer(hwnd);
+            flush_config();
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             // Bring the IME in line with the layout that is now visible.
@@ -209,9 +239,67 @@ pub(crate) fn multitap() -> bool {
     APP.with(|app| app.borrow().composer.multitap())
 }
 
-/// Turns multi-tap (ガラケー打ち) on or off.
+/// Turns multi-tap (ガラケー打ち) on or off and saves the choice.
 pub(crate) fn set_multitap(on: bool) {
-    APP.with(|app| app.borrow_mut().composer.set_multitap(on));
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        app.composer.set_multitap(on);
+        app.config.multitap = on;
+        app.config_dirty = true;
+    });
+    flush_config();
+}
+
+/// A copy of the current settings.
+pub(crate) fn config() -> Config {
+    APP.with(|app| app.borrow().config.clone())
+}
+
+/// Applies settings from the settings dialog and saves them. The remembered
+/// window position and tab are kept: the dialog does not edit them.
+pub(crate) fn apply_config(mut new: Config) {
+    new.validate();
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        new.window_x = app.config.window_x;
+        new.window_y = app.config.window_y;
+        new.last_tab = app.config.last_tab.clone();
+
+        if app.composer.multitap() != new.multitap {
+            app.composer.set_multitap(new.multitap);
+        }
+        app.composer.set_timeout_ms(new.multitap_timeout_ms);
+        app.config = new;
+        app.config_dirty = true;
+    });
+
+    // The borrow is released: resizing re-enters the window procedure.
+    let hwnd = keyboard_hwnd();
+    if !hwnd.is_invalid() {
+        unsafe { apply_size(hwnd) };
+        invalidate(hwnd);
+    }
+    flush_config();
+}
+
+/// Writes the settings file when something changed since the last write.
+/// Best effort: a failed write is retried at the next flush.
+pub(crate) fn flush_config() {
+    let snapshot = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let dirty = core::mem::take(&mut app.config_dirty);
+        dirty.then(|| app.config.clone())
+    });
+    if let Some(config) = snapshot {
+        if config.save().is_err() {
+            APP.with(|app| app.borrow_mut().config_dirty = true);
+        }
+    }
+}
+
+/// Handle of the keyboard window (invalid before [`create`]).
+fn keyboard_hwnd() -> HWND {
+    HWND(KEYBOARD_HWND.load(Ordering::Relaxed) as *mut c_void)
 }
 
 /// Turns off the touch and pen visual feedback for every feedback type.
@@ -243,9 +331,40 @@ fn scale(dip: i32, dpi: u32) -> i32 {
     ((dip as i64 * dpi as i64 + (BASE_DPI / 2) as i64) / BASE_DPI as i64) as i32
 }
 
+/// Converts DIPs at 100% scale to pixels for a window scale in percent.
+fn scale_percent(dip: i32, percent: u32, dpi: u32) -> i32 {
+    let numerator = dip as i64 * percent as i64 * dpi as i64;
+    let denominator = FULL_SCALE_PERCENT * BASE_DPI as i64;
+    ((numerator + denominator / 2) / denominator) as i32
+}
+
+/// Window size in pixels for a DPI and a scale in percent.
+fn window_size_px(dpi: u32, percent: u32) -> (i32, i32) {
+    (
+        scale_percent(WINDOW_WIDTH_DIP, percent, dpi),
+        scale_percent(BAR_HEIGHT_DIP + KEYS_HEIGHT_DIP, percent, dpi),
+    )
+}
+
 /// Height of the drag bar in pixels.
-fn bar_height_px(dpi: u32) -> i32 {
-    scale(BAR_HEIGHT_DIP, dpi)
+fn bar_height_px(dpi: u32, percent: u32) -> i32 {
+    scale_percent(BAR_HEIGHT_DIP, percent, dpi)
+}
+
+/// The configured window scale in percent.
+fn scale_percent_setting() -> u32 {
+    APP.with(|app| app.borrow().config.window_scale_percent)
+}
+
+/// Height of `hwnd`'s drag bar in pixels at the configured scale.
+unsafe fn bar_px(hwnd: HWND) -> i32 {
+    bar_height_px(dpi_of(hwnd), scale_percent_setting())
+}
+
+/// Flick distance threshold in pixels at `dpi`.
+fn flick_threshold_px(dpi: u32) -> f32 {
+    let mm = APP.with(|app| app.borrow().config.flick_threshold_mm);
+    flick::mm_to_px(mm as f32, dpi)
 }
 
 /// Keeps `[pos, pos + size)` inside `[lo, hi)`; `lo` wins when it does not fit.
@@ -253,8 +372,10 @@ fn clamp_origin(pos: i32, size: i32, lo: i32, hi: i32) -> i32 {
     pos.min(hi - size).max(lo)
 }
 
-/// Bottom-right corner of the primary work area, with a margin.
-fn initial_bounds(dpi: u32) -> Result<(i32, i32, i32, i32)> {
+/// Position and size for the first show: the remembered position clamped
+/// into the nearest monitor's work area, else the bottom-right corner of the
+/// primary work area with a margin.
+fn initial_bounds(dpi: u32, config: &Config) -> Result<(i32, i32, i32, i32)> {
     let mut work = RECT::default();
     unsafe {
         SystemParametersInfoW(
@@ -265,12 +386,98 @@ fn initial_bounds(dpi: u32) -> Result<(i32, i32, i32, i32)> {
         )?;
     }
 
-    let width = scale(WINDOW_WIDTH_DIP, dpi);
-    let height = scale(BAR_HEIGHT_DIP + KEYS_HEIGHT_DIP, dpi);
+    let (width, height) = window_size_px(dpi, config.window_scale_percent);
+    if let (Some(x), Some(y)) = (config.window_x, config.window_y) {
+        if let Some((x, y)) = unsafe { clamp_into_nearest_work_area(x, y, width, height) } {
+            return Ok((x, y, width, height));
+        }
+    }
+
     let margin = scale(SCREEN_MARGIN_DIP, dpi);
     let x = clamp_origin(work.right - margin - width, width, work.left, work.right);
     let y = clamp_origin(work.bottom - margin - height, height, work.top, work.bottom);
     Ok((x, y, width, height))
+}
+
+/// Clamps a `width` x `height` window at `(x, y)` into the work area of the
+/// monitor nearest to it. `None` when the monitor cannot be queried.
+unsafe fn clamp_into_nearest_work_area(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32)> {
+    let rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(width),
+        bottom: y.saturating_add(height),
+    };
+    let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return None;
+    }
+    let work = info.rcWork;
+    Some((
+        clamp_origin(x, width, work.left, work.right),
+        clamp_origin(y, height, work.top, work.bottom),
+    ))
+}
+
+/// Resizes the window to the configured scale at its current DPI, keeping
+/// its top-left corner and then moving it back inside the work area.
+unsafe fn apply_size(hwnd: HWND) {
+    let (width, height) = window_size_px(dpi_of(hwnd), scale_percent_setting());
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return;
+    }
+    if (window.right - window.left, window.bottom - window.top) == (width, height) {
+        return;
+    }
+
+    // The borrow is not held: SetWindowPos sends WM_SIZE.
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        0,
+        0,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+    );
+    clamp_to_work_area(hwnd);
+    invalidate(hwnd);
+}
+
+/// Remembers the window position so the next launch can restore it.
+unsafe fn remember_position(hwnd: HWND) {
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_err() {
+        return;
+    }
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let position = (Some(window.left), Some(window.top));
+        if (app.config.window_x, app.config.window_y) != position {
+            (app.config.window_x, app.config.window_y) = position;
+            app.config_dirty = true;
+        }
+    });
+    flush_config();
+}
+
+/// The tab identifier to remember for `identifier`.
+fn persistent_tab(identifier: &str) -> &str {
+    if TRANSIENT_TABS.contains(&identifier) {
+        TRANSIENT_TAB_BASE
+    } else {
+        identifier
+    }
 }
 
 /// Moves the window back inside the work area of the monitor it is on,
@@ -381,7 +588,9 @@ unsafe extern "system" fn wnd_proc(
             // Like the other pointer messages, the id is in `wparam`.
             let id = pointer_id(wparam);
             let _ = remove_pointer(id);
-            end_drag(id);
+            if end_drag(id) {
+                remember_position(hwnd);
+            }
             rearm_timer(hwnd);
             invalidate(hwnd);
             LRESULT(0)
@@ -476,7 +685,7 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     let width = (client.right - client.left) as f32;
-    let bar = bar_height_px(dpi_of(hwnd));
+    let bar = bar_px(hwnd);
     let keys_height = (client.bottom - client.top - bar) as f32;
 
     let id = pointer_id(wparam);
@@ -505,10 +714,11 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         let mut app = app.borrow_mut();
         let app = &mut *app;
         let layout = &app.layouts[app.current];
+        let start_ms = app.config.longpress_ms;
         // Keys without a long press get no deadline, hence no timer.
         let hold = match layout.interface.keys.get(key) {
-            Some(entry) => Hold::new(&longpress::classify(&entry.key), now),
-            None => Hold::new(&Kind::None, now),
+            Some(entry) => Hold::new(&longpress::classify(&entry.key), now, start_ms),
+            None => Hold::new(&Kind::None, now, start_ms),
         };
         app.pointers.push(KeyPointer {
             id,
@@ -587,7 +797,7 @@ unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     }
 
     let dpi = dpi_of(hwnd);
-    let threshold = flick::mm_to_px(FLICK_THRESHOLD_MM, dpi);
+    let threshold = flick_threshold_px(dpi);
     let step_px = flick::mm_to_px(longpress::SPACE_DRAG_STEP_MM, dpi);
     let (changed, outputs) = APP.with(|app| {
         let mut app = app.borrow_mut();
@@ -656,6 +866,7 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let id = pointer_id(wparam);
     if end_drag(id) {
         release_capture_if_idle(hwnd);
+        remember_position(hwnd);
         return;
     }
 
@@ -666,7 +877,7 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let dir = flick_dir(
         pointer.down,
         screen_point(lparam),
-        flick::mm_to_px(FLICK_THRESHOLD_MM, dpi_of(hwnd)),
+        flick_threshold_px(dpi_of(hwnd)),
     );
     let now_ms = GetMessageTime() as u32;
     let outputs = APP.with(|app| {
@@ -734,6 +945,12 @@ fn switch_tab(identifier: &str) -> Option<bool> {
         app.composer.reset();
         // Held keys refer to the old layout.
         app.pointers.clear();
+        // Written to disk at hide, drag end, settings OK and exit.
+        let tab = persistent_tab(identifier);
+        if app.config.last_tab.as_deref() != Some(tab) {
+            app.config.last_tab = Some(tab.to_string());
+            app.config_dirty = true;
+        }
         change
     })
 }
@@ -751,7 +968,7 @@ unsafe fn on_timer(hwnd: HWND) {
     }
     let width = (client.right - client.left) as f32;
     let height = (client.bottom - client.top) as f32;
-    let bar = bar_height_px(dpi_of(hwnd)) as f32;
+    let bar = bar_px(hwnd) as f32;
 
     let (outputs, changed) = APP.with(|app| {
         let mut app = app.borrow_mut();
@@ -891,12 +1108,18 @@ unsafe fn paint(hwnd: HWND) {
     let mut paint_struct = PAINTSTRUCT::default();
     let _hdc = BeginPaint(hwnd, &mut paint_struct);
 
-    let bar_height = bar_height_px(dpi_of(hwnd)) as f32;
+    let bar_height = bar_px(hwnd) as f32;
     APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = &mut *app;
         let pressed: Vec<usize> = app.pointers.iter().map(|pointer| pointer.key).collect();
-        let guide = active_guide(app);
+        // With the guide off the pressed key is still highlighted above; only
+        // the flick boxes are skipped. Long-press popups are unaffected.
+        let guide = if app.config.show_flick_guide {
+            active_guide(app)
+        } else {
+            None
+        };
         let popup = active_popup(app);
         let layout = &app.layouts[app.current];
         app.renderer
@@ -904,4 +1127,31 @@ unsafe fn paint(hwnd: HWND) {
     });
 
     let _ = EndPaint(hwnd, &paint_struct);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_percent_is_identity_at_full_scale_and_96_dpi() {
+        assert_eq!(scale_percent(360, 100, 96), 360);
+        assert_eq!(window_size_px(96, 100), (360, 288));
+    }
+
+    #[test]
+    fn scale_percent_combines_dpi_and_percent() {
+        // 150% DPI and 200% window scale triple the size again.
+        assert_eq!(window_size_px(144, 200), (1080, 864));
+        assert_eq!(window_size_px(96, 70), (252, 202));
+        assert_eq!(bar_height_px(96, 100), 28);
+        assert_eq!(bar_height_px(192, 150), 84);
+    }
+
+    #[test]
+    fn transient_tabs_are_remembered_as_lower_case() {
+        assert_eq!(persistent_tab("gboard_en_upper"), "gboard_en_lower");
+        assert_eq!(persistent_tab("gboard_en_caps"), "gboard_en_lower");
+        assert_eq!(persistent_tab("gboard_ja_flick"), "gboard_ja_flick");
+    }
 }

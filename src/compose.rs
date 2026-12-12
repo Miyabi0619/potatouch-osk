@@ -59,6 +59,11 @@ impl Composer {
         self.reset();
     }
 
+    /// Sets how long a tap keeps the multi-tap cycle alive.
+    pub fn set_timeout_ms(&mut self, timeout_ms: u32) {
+        self.timeout_ms = timeout_ms;
+    }
+
     /// Forgets pending multi-tap / last-kana state (tab switch, hide, ...).
     pub fn reset(&mut self) {
         self.pending = None;
@@ -489,6 +494,27 @@ mod tests {
                 "tap at {now}ms"
             );
         }
+    }
+
+    #[test]
+    fn timeout_can_be_changed() {
+        let layout = ja_layout();
+        let ka = key_index(&layout, "か");
+        let mut composer = Composer::new(true, 800);
+        composer.set_timeout_ms(2000);
+        assert_eq!(
+            composer.press(&layout, ka, FlickDir::Center, 1000),
+            romaji("ka")
+        );
+        assert_eq!(
+            composer.press(&layout, ka, FlickDir::Center, 2900),
+            back_romaji("ki")
+        );
+        composer.set_timeout_ms(300);
+        assert_eq!(
+            composer.press(&layout, ka, FlickDir::Center, 3300),
+            romaji("ka")
+        );
     }
 
     #[test]

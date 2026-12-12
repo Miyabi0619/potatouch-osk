@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::settings;
 use crate::window;
 
 const TRAY_ICON_ID: u32 = 1;
@@ -22,6 +23,7 @@ const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const CMD_TOGGLE: i32 = 1;
 const CMD_QUIT: i32 = 2;
 const CMD_MULTITAP: i32 = 3;
+const CMD_SETTINGS: i32 = 4;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -124,6 +126,7 @@ unsafe fn show_menu(hwnd: HWND) {
             w!("ガラケー打ち"),
         )
         .is_ok()
+        && AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("設定...")).is_ok()
         && AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()).is_ok()
         && AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("終了")).is_ok();
 
@@ -149,7 +152,9 @@ unsafe fn show_menu(hwnd: HWND) {
         match command.0 {
             CMD_TOGGLE => window::toggle(),
             CMD_MULTITAP => window::set_multitap(!window::multitap()),
+            CMD_SETTINGS => settings::open(),
             CMD_QUIT => {
+                window::flush_config();
                 let _ = DestroyWindow(hwnd);
             }
             _ => {}
