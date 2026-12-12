@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ScreenToClient,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Controls::{
     SetWindowFeedbackSetting, FEEDBACK_GESTURE_PRESSANDTAP, FEEDBACK_PEN_BARRELVISUALIZATION,
     FEEDBACK_TOUCH_CONTACTVISUALIZATION, FEEDBACK_TOUCH_DOUBLETAP, FEEDBACK_TOUCH_PRESSANDHOLD,
@@ -18,21 +19,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, Se
 use windows::Win32::UI::Input::Pointer::GetPointerType;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetMessageTime, GetSystemMetrics,
-    GetWindowRect, IsWindowVisible, RegisterClassW, SetWindowPos, ShowWindow,
+    GetWindowRect, IsWindowVisible, KillTimer, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
     SystemParametersInfoW, MA_NOACTIVATE, PA_NOACTIVATE, POINTER_INPUT_TYPE, PT_MOUSE,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
     SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_MOUSEACTIVATE, WM_PAINT, WM_POINTERACTIVATE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::action::Output;
 use crate::compose::{Composer, DEFAULT_MULTITAP_TIMEOUT_MS};
 use crate::flick::{self, FlickDir};
+use crate::ime;
 use crate::layout::{self, Key, Layout, Variation};
-use crate::render::Renderer;
+use crate::longpress::{self, Fire, Hold, Kind, Release};
+use crate::render::{PopupView, Renderer};
 use crate::sender;
 
 static KEYBOARD_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -54,6 +57,9 @@ const SCREEN_MARGIN_DIP: i32 = 16;
 const BASE_DPI: u32 = 96;
 /// Pointer travel (in millimetres) before a press counts as a flick.
 const FLICK_THRESHOLD_MM: f32 = 3.0;
+/// Id of the one timer that drives long presses. It exists only while a held
+/// key still has something scheduled.
+const LONGPRESS_TIMER_ID: usize = 1;
 /// Multi-tap (ガラケー打ち) is on until the user turns it off in the tray menu.
 const DEFAULT_MULTITAP: bool = true;
 
@@ -76,6 +82,16 @@ struct KeyPointer {
     down: POINT,
     /// Flick direction at the last pointer update.
     dir: FlickDir,
+    /// Screen position at the last pointer update.
+    last: POINT,
+    /// Long-press progress.
+    hold: Hold,
+    /// Screen position when the long press fired; drags are measured from it.
+    anchor: POINT,
+    /// Pointer offset from the left edge of the key when the popup opened.
+    popup_rel_x: f32,
+    /// Signed box distance of the variation popup.
+    popup_pitch: f32,
 }
 
 /// A drag of the window by its top bar.
@@ -96,6 +112,8 @@ struct App {
     composer: Composer,
     pointers: Vec<KeyPointer>,
     drag: Option<Drag>,
+    /// Whether the long-press timer currently exists.
+    timer_armed: bool,
 }
 
 impl App {
@@ -112,6 +130,7 @@ impl App {
             composer: Composer::new(DEFAULT_MULTITAP, DEFAULT_MULTITAP_TIMEOUT_MS),
             pointers: Vec::new(),
             drag: None,
+            timer_armed: false,
         }
     }
 }
@@ -170,8 +189,17 @@ pub(crate) fn toggle() {
                 app.pointers.clear();
                 app.drag = None;
             });
+            rearm_timer(hwnd);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Bring the IME in line with the layout that is now visible.
+            let open = APP.with(|app| {
+                let app = app.borrow();
+                ime::open_for_language(&app.layouts[app.current].language)
+            });
+            if let Some(open) = open {
+                sender::set_ime_open(open);
+            }
         }
     }
 }
@@ -354,7 +382,12 @@ unsafe extern "system" fn wnd_proc(
             let id = pointer_id(wparam);
             let _ = remove_pointer(id);
             end_drag(id);
+            rearm_timer(hwnd);
             invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == LONGPRESS_TIMER_ID => {
+            on_timer(hwnd);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -467,15 +500,30 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     };
 
+    let now = GetTickCount();
     APP.with(|app| {
-        app.borrow_mut().pointers.push(KeyPointer {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let layout = &app.layouts[app.current];
+        // Keys without a long press get no deadline, hence no timer.
+        let hold = match layout.interface.keys.get(key) {
+            Some(entry) => Hold::new(&longpress::classify(&entry.key), now),
+            None => Hold::new(&Kind::None, now),
+        };
+        app.pointers.push(KeyPointer {
             id,
             key,
             down: screen,
             dir: FlickDir::Center,
+            last: screen,
+            hold,
+            anchor: screen,
+            popup_rel_x: 0.0,
+            popup_pitch: 0.0,
         });
     });
     capture_if_mouse(hwnd, id);
+    rearm_timer(hwnd);
     invalidate(hwnd);
 }
 
@@ -538,19 +586,52 @@ unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
 
-    let threshold = flick::mm_to_px(FLICK_THRESHOLD_MM, dpi_of(hwnd));
-    let changed = APP.with(|app| {
+    let dpi = dpi_of(hwnd);
+    let threshold = flick::mm_to_px(FLICK_THRESHOLD_MM, dpi);
+    let step_px = flick::mm_to_px(longpress::SPACE_DRAG_STEP_MM, dpi);
+    let (changed, outputs) = APP.with(|app| {
         let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let layout = &app.layouts[app.current];
         let Some(pointer) = app.pointers.iter_mut().find(|pointer| pointer.id == id) else {
-            return false;
+            return (false, Vec::new());
         };
+
+        pointer.last = screen;
         let dir = flick_dir(pointer.down, screen, threshold);
-        if dir == pointer.dir {
-            return false;
-        }
+        let mut changed = dir != pointer.dir;
         pointer.dir = dir;
-        true
+
+        let mut outputs = Vec::new();
+        if pointer.hold.fired {
+            let dx = (screen.x - pointer.anchor.x) as f32;
+            let entry = layout.interface.keys.get(pointer.key);
+            match entry.map(|entry| longpress::classify(&entry.key)) {
+                Some(Kind::Variations(variations)) => {
+                    let selected = longpress::variation_index(
+                        pointer.popup_rel_x + dx,
+                        pointer.popup_pitch,
+                        variations.len(),
+                    );
+                    if selected != pointer.hold.selected {
+                        pointer.hold.selected = selected;
+                        changed = true;
+                    }
+                }
+                Some(Kind::CursorBar) => {
+                    let delta =
+                        longpress::cursor_steps_delta(dx, step_px, pointer.hold.cursor_steps);
+                    pointer.hold.cursor_steps += delta;
+                    outputs = longpress::plan_cursor_steps(delta);
+                }
+                _ => {}
+            }
+        }
+        (changed, outputs)
     });
+
+    // The borrow is released: emitting input must not run under it.
+    dispatch(outputs);
     if changed {
         invalidate(hwnd);
     }
@@ -592,35 +673,176 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         let mut app = app.borrow_mut();
         let app = &mut *app;
         let layout = &app.layouts[app.current];
-        app.composer.press(layout, pointer.key, dir, now_ms)
+        let Some(entry) = layout.interface.keys.get(pointer.key) else {
+            return Vec::new();
+        };
+
+        let kind = longpress::classify(&entry.key);
+        match longpress::on_release(&pointer.hold, &kind) {
+            Release::Press => app.composer.press(layout, pointer.key, dir, now_ms),
+            Release::Nothing => Vec::new(),
+            Release::Variation(index) => {
+                app.composer.reset();
+                match kind {
+                    Kind::Variations(variations) => variations
+                        .get(index)
+                        .map(|key| longpress::variation_outputs(key, &layout.language))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                }
+            }
+        }
     });
 
     // The borrow is released: emitting input must not run under it.
-    for output in outputs {
-        match output {
-            Output::SwitchTab(identifier) => switch_tab(&identifier),
-            other => sender::emit(&other),
-        }
-    }
+    dispatch(outputs);
+    rearm_timer(hwnd);
     release_capture_if_idle(hwnd);
     invalidate(hwnd);
 }
 
-/// Switches to the layout with `identifier` when it exists.
-fn switch_tab(identifier: &str) {
+/// Emits outputs in order. Tab switches change the layout (and may move the
+/// IME state); everything else goes to `SendInput`. Must not be called while
+/// the APP borrow is held.
+fn dispatch(outputs: Vec<Output>) {
+    for output in outputs {
+        match output {
+            Output::SwitchTab(identifier) => {
+                if let Some(open) = switch_tab(&identifier) {
+                    sender::set_ime_open(open);
+                }
+            }
+            other => sender::emit(&other),
+        }
+    }
+}
+
+/// Switches to the layout with `identifier` when it exists. Returns the IME
+/// open state to request when the switch changes the language.
+fn switch_tab(identifier: &str) -> Option<bool> {
     APP.with(|app| {
         let mut app = app.borrow_mut();
-        let target = app
+        let index = app
             .layouts
             .iter()
-            .position(|layout| layout.identifier == identifier);
-        if let Some(index) = target {
-            app.current = index;
-            app.composer.reset();
-            // Held keys refer to the old layout.
-            app.pointers.clear();
+            .position(|layout| layout.identifier == identifier)?;
+        let change = ime::change_for_switch(
+            &app.layouts[app.current].language,
+            &app.layouts[index].language,
+        );
+        app.current = index;
+        app.composer.reset();
+        // Held keys refer to the old layout.
+        app.pointers.clear();
+        change
+    })
+}
+
+/// Runs the due part of every held key's long press.
+unsafe fn on_timer(hwnd: HWND) {
+    let now = GetTickCount();
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    if GetClientRect(hwnd, &mut client).is_err() || !ScreenToClient(hwnd, &mut origin).as_bool() {
+        // Without geometry nothing can fire; stop the timer instead of spinning.
+        APP.with(|app| app.borrow_mut().pointers.clear());
+        rearm_timer(hwnd);
+        return;
+    }
+    let width = (client.right - client.left) as f32;
+    let height = (client.bottom - client.top) as f32;
+    let bar = bar_height_px(dpi_of(hwnd)) as f32;
+
+    let (outputs, changed) = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let layout = &app.layouts[app.current];
+        let mut outputs = Vec::new();
+        let mut changed = false;
+
+        for pointer in app.pointers.iter_mut() {
+            let Some(entry) = layout.interface.keys.get(pointer.key) else {
+                pointer.hold.due = None;
+                continue;
+            };
+            let kind = longpress::classify(&entry.key);
+            // Only flick keys cancel a long press by moving: on other keys
+            // (shift, space, delete, ...) a slightly moving finger or mouse
+            // must still long-press.
+            let dir = if has_flick(&entry.key) {
+                pointer.dir
+            } else {
+                FlickDir::Center
+            };
+            match longpress::on_due(&mut pointer.hold, &kind, dir, now) {
+                Fire::Nothing => {}
+                Fire::Run { start, repeat } => {
+                    app.composer.reset();
+                    outputs.extend(longpress::plan_run(&kind, &layout.language, start, repeat));
+                }
+                Fire::ShowVariations => {
+                    app.composer.reset();
+                    if let Kind::Variations(variations) = &kind {
+                        let mut cell = layout::key_rect(layout, pointer.key, width, height - bar);
+                        cell.y += bar;
+                        let popup = longpress::popup_layout(cell, variations.len(), width, height);
+                        pointer.anchor = pointer.last;
+                        pointer.popup_rel_x = (pointer.last.x + origin.x) as f32 - cell.x;
+                        pointer.popup_pitch = popup.pitch;
+                    }
+                    changed = true;
+                }
+                Fire::StartCursorBar => {
+                    app.composer.reset();
+                    pointer.anchor = pointer.last;
+                    changed = true;
+                }
+            }
         }
+        (outputs, changed)
     });
+
+    // The borrow is released: emitting input must not run under it.
+    dispatch(outputs);
+    rearm_timer(hwnd);
+    if changed {
+        invalidate(hwnd);
+    }
+}
+
+/// Whether the key has at least one flick variation.
+fn has_flick(key: &layout::Key) -> bool {
+    matches!(key, layout::Key::Custom(custom)
+        if custom.variations.iter().any(|variation| matches!(variation, layout::Variation::Flick { .. })))
+}
+
+/// Makes the long-press timer match what is scheduled: one timer set to the
+/// earliest deadline of any held key, or no timer at all. This is the only
+/// place that creates or kills it, and every change to the held keys ends
+/// here, so an idle keyboard has no timer.
+fn rearm_timer(hwnd: HWND) {
+    let now = unsafe { GetTickCount() };
+    let (delay, armed) = APP.with(|app| {
+        let app = app.borrow();
+        let delay = longpress::next_delay(
+            app.pointers.iter().filter_map(|pointer| pointer.hold.due),
+            now,
+        );
+        (delay, app.timer_armed)
+    });
+
+    match delay {
+        Some(ms) => {
+            // SetTimer on an existing id replaces its interval.
+            let created = unsafe { SetTimer(Some(hwnd), LONGPRESS_TIMER_ID, ms, None) } != 0;
+            APP.with(|app| app.borrow_mut().timer_armed = created);
+        }
+        None if armed => {
+            let _ = unsafe { KillTimer(Some(hwnd), LONGPRESS_TIMER_ID) };
+            APP.with(|app| app.borrow_mut().timer_armed = false);
+        }
+        None => {}
+    }
 }
 
 /// Asks for a repaint without polling.
@@ -649,7 +871,22 @@ fn active_guide(app: &App) -> Option<(usize, FlickDir)> {
     })
 }
 
-/// Paints the current layout with its pressed keys and flick guide.
+/// The held key whose long-press variation popup is open.
+fn active_popup(app: &App) -> Option<PopupView> {
+    let layout = &app.layouts[app.current];
+    app.pointers.iter().find_map(|pointer| {
+        if !pointer.hold.fired {
+            return None;
+        }
+        let entry = layout.interface.keys.get(pointer.key)?;
+        matches!(longpress::classify(&entry.key), Kind::Variations(_)).then_some(PopupView {
+            key: pointer.key,
+            selected: pointer.hold.selected,
+        })
+    })
+}
+
+/// Paints the current layout with its pressed keys, flick guide and popup.
 unsafe fn paint(hwnd: HWND) {
     let mut paint_struct = PAINTSTRUCT::default();
     let _hdc = BeginPaint(hwnd, &mut paint_struct);
@@ -660,8 +897,10 @@ unsafe fn paint(hwnd: HWND) {
         let app = &mut *app;
         let pressed: Vec<usize> = app.pointers.iter().map(|pointer| pointer.key).collect();
         let guide = active_guide(app);
+        let popup = active_popup(app);
         let layout = &app.layouts[app.current];
-        app.renderer.draw(hwnd, layout, &pressed, guide, bar_height);
+        app.renderer
+            .draw(hwnd, layout, &pressed, guide, popup, bar_height);
     });
 
     let _ = EndPaint(hwnd, &paint_struct);

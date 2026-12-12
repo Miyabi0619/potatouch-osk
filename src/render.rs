@@ -29,9 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::flick::FlickDir;
 use crate::layout::{
-    inset, key_rect, CustomKey, Direction, Key, KeyColor, KeyEntry, Label, Layout, RectF,
-    SystemKey, Variation,
+    inset, key_rect, shift_into, union, CustomKey, Direction, Key, KeyColor, KeyEntry, Label,
+    Layout, RectF, SystemKey, Variation,
 };
+use crate::longpress::popup_layout;
 
 /// Fraction of a key cell used as the gap between neighbouring keys.
 const GAP_RATIO: f32 = 0.03;
@@ -111,6 +112,15 @@ struct TextFormats {
     key_height: f32,
 }
 
+/// The long-press variation popup to draw.
+#[derive(Clone, Copy)]
+pub(crate) struct PopupView {
+    /// Index of the held key.
+    pub key: usize,
+    /// Index of the highlighted variation.
+    pub selected: usize,
+}
+
 /// Direct2D renderer for the keyboard window.
 #[derive(Default)]
 pub(crate) struct Renderer {
@@ -149,13 +159,15 @@ impl Renderer {
     /// Paints `layout` into `hwnd`. `pressed` holds the indexes of keys that
     /// are currently held down. `guide` is the key whose flick guide is
     /// shown, with the current flick direction. `bar_height` is the height
-    /// in pixels of the drag bar above the key area.
+    /// in pixels of the drag bar above the key area. `popup` is the
+    /// long-press variation row, if one is open.
     pub(crate) fn draw(
         &mut self,
         hwnd: HWND,
         layout: &Layout,
         pressed: &[usize],
         guide: Option<(usize, FlickDir)>,
+        popup: Option<PopupView>,
         bar_height: f32,
     ) {
         let mut client = RECT::default();
@@ -181,7 +193,7 @@ impl Renderer {
             bar_height,
             keys_height,
         };
-        if self.paint(layout, pressed, guide, frame) {
+        if self.paint(layout, pressed, guide, popup, frame) {
             self.drop_target();
         }
     }
@@ -250,6 +262,7 @@ impl Renderer {
         layout: &Layout,
         pressed: &[usize],
         guide: Option<(usize, FlickDir)>,
+        popup: Option<PopupView>,
         frame: Frame,
     ) -> bool {
         let (Some(target), Some(brushes), Some(text)) = (
@@ -279,6 +292,10 @@ impl Renderer {
 
         if let Some((index, dir)) = guide {
             draw_guide(target, brushes, text, layout, index, dir, frame);
+        }
+
+        if let Some(popup) = popup {
+            draw_popup(target, brushes, text, layout, popup, frame);
         }
 
         match unsafe { target.EndDraw(None, None) } {
@@ -350,8 +367,8 @@ fn draw_bar(target: &ID2D1HwndRenderTarget, brushes: &Brushes, frame: Frame) {
 }
 
 /// Draws the flick guide for the pressed key `index`: the key itself is
-/// highlighted and one box per flick variation sits next to it. The render
-/// target clips boxes that extend past the client area.
+/// highlighted and one box per flick variation sits next to it. The whole
+/// cross is shifted as one piece so every box stays inside the client area.
 fn draw_guide(
     target: &ID2D1HwndRenderTarget,
     brushes: &Brushes,
@@ -371,9 +388,9 @@ fn draw_guide(
         return;
     };
 
-    fill_rounded(target, &brushes.selected, rect);
-    draw_label(target, &brushes.dark, text, &layout.language, entry, rect);
-
+    // Collect the boxes first: the shift depends on the extent of all of them.
+    let mut boxes = Vec::new();
+    let mut bounds = rect;
     for variation in &custom.variations {
         let Variation::Flick {
             direction: Some(direction),
@@ -391,14 +408,84 @@ fn draw_guide(
             y: rect.y + offset_y * rect.h,
             ..rect
         };
-        let active = flick == dir;
-        let (fill, label_brush) = if active {
+        bounds = union(bounds, boxed);
+        boxes.push((flick, boxed, variation_text(key)));
+    }
+
+    let (shift_x, shift_y) = shift_into(bounds, frame.width, frame.bar_height + frame.keys_height);
+    let moved = |rect: RectF| RectF {
+        x: rect.x + shift_x,
+        y: rect.y + shift_y,
+        ..rect
+    };
+
+    let key_rect = moved(rect);
+    fill_rounded(target, &brushes.selected, key_rect);
+    draw_label(
+        target,
+        &brushes.dark,
+        text,
+        &layout.language,
+        entry,
+        key_rect,
+    );
+
+    for (flick, boxed, label) in boxes {
+        let boxed = moved(boxed);
+        let (fill, label_brush) = if flick == dir {
             (&brushes.selected, &brushes.dark)
         } else {
             (&brushes.pressed, &brushes.label)
         };
         fill_rounded(target, fill, boxed);
-        draw_text(target, label_brush, &text.main, variation_text(key), boxed);
+        draw_text(target, label_brush, &text.main, label, boxed);
+    }
+}
+
+/// Draws the long-press variation row above the held key, with the selected
+/// variation highlighted. The row is kept inside the client area.
+fn draw_popup(
+    target: &ID2D1HwndRenderTarget,
+    brushes: &Brushes,
+    text: &TextFormats,
+    layout: &Layout,
+    popup: PopupView,
+    frame: Frame,
+) {
+    let Some(entry) = layout.interface.keys.get(popup.key) else {
+        return;
+    };
+    let Key::Custom(custom) = &entry.key else {
+        return;
+    };
+
+    let labels: Vec<&str> = custom
+        .variations
+        .iter()
+        .filter_map(|variation| match variation {
+            Variation::LongPress { key } => Some(variation_text(key)),
+            Variation::Flick { .. } => None,
+        })
+        .collect();
+
+    let mut cell = key_rect(layout, popup.key, frame.width, frame.keys_height);
+    cell.y += frame.bar_height;
+    let row = popup_layout(
+        cell,
+        labels.len(),
+        frame.width,
+        frame.bar_height + frame.keys_height,
+    );
+
+    for (index, (boxed, label)) in row.boxes.iter().zip(labels).enumerate() {
+        let boxed = inset(*boxed, GAP_RATIO);
+        let (fill, label_brush) = if index == popup.selected {
+            (&brushes.selected, &brushes.dark)
+        } else {
+            (&brushes.pressed, &brushes.label)
+        };
+        fill_rounded(target, fill, boxed);
+        draw_text(target, label_brush, &text.main, label, boxed);
     }
 }
 

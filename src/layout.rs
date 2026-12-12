@@ -367,6 +367,40 @@ pub fn inset(rect: RectF, gap_ratio: f32) -> RectF {
     }
 }
 
+/// Smallest `(dx, dy)` that moves `bounds` fully inside a client area of
+/// `client_w` x `client_h`. When `bounds` is larger than the area on an axis,
+/// its left/top edge is aligned with the area instead.
+pub fn shift_into(bounds: RectF, client_w: f32, client_h: f32) -> (f32, f32) {
+    fn axis(pos: f32, size: f32, limit: f32) -> f32 {
+        let mut shift = 0.0;
+        if pos + size > limit {
+            shift = limit - (pos + size);
+        }
+        if pos + shift < 0.0 {
+            shift = -pos;
+        }
+        shift
+    }
+    (
+        axis(bounds.x, bounds.w, client_w),
+        axis(bounds.y, bounds.h, client_h),
+    )
+}
+
+/// Smallest rectangle containing both `a` and `b`.
+pub fn union(a: RectF, b: RectF) -> RectF {
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let right = (a.x + a.w).max(b.x + b.w);
+    let bottom = (a.y + a.h).max(b.y + b.h);
+    RectF {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+}
+
 /// Whether `(x, y)` lies inside `rect` (left/top inclusive, right/bottom
 /// exclusive).
 pub fn contains(rect: RectF, x: f32, y: f32) -> bool {
@@ -690,6 +724,61 @@ mod tests {
         assert_eq!(inner.y, 23.0);
         assert_eq!(inner.w, 97.0);
         assert_eq!(inner.h, 194.0);
+    }
+
+    #[test]
+    fn shift_into_moves_overflowing_bounds_back() {
+        let rect = |x, y, w, h| RectF { x, y, w, h };
+        assert_eq!(
+            shift_into(rect(10.0, 10.0, 50.0, 50.0), 100.0, 100.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            shift_into(rect(-20.0, 10.0, 50.0, 50.0), 100.0, 100.0),
+            (20.0, 0.0)
+        );
+        assert_eq!(
+            shift_into(rect(70.0, 10.0, 50.0, 50.0), 100.0, 100.0),
+            (-20.0, 0.0)
+        );
+        assert_eq!(
+            shift_into(rect(10.0, 80.0, 50.0, 50.0), 100.0, 100.0),
+            (0.0, -30.0)
+        );
+        assert_eq!(
+            shift_into(rect(10.0, -5.0, 50.0, 50.0), 100.0, 100.0),
+            (0.0, 5.0)
+        );
+        // Larger than the area: align to the left/top edge.
+        assert_eq!(
+            shift_into(rect(30.0, 10.0, 150.0, 50.0), 100.0, 100.0),
+            (-30.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn union_covers_both_rects() {
+        let a = RectF {
+            x: 10.0,
+            y: 10.0,
+            w: 10.0,
+            h: 10.0,
+        };
+        let b = RectF {
+            x: 0.0,
+            y: 15.0,
+            w: 5.0,
+            h: 30.0,
+        };
+        assert_eq!(
+            union(a, b),
+            RectF {
+                x: 0.0,
+                y: 10.0,
+                w: 20.0,
+                h: 35.0
+            }
+        );
     }
 
     #[test]

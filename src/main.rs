@@ -6,7 +6,9 @@
 mod action;
 mod compose;
 mod flick;
+mod ime;
 mod layout;
+mod longpress;
 mod render;
 mod romaji;
 mod sender;
