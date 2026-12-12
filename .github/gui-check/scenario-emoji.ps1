@@ -12,13 +12,13 @@ function CellAt($g, $i) {
   $row = [Math]::Floor($i / $g.cols); $col = $i % $g.cols
   return @(($g.L + $g.cw * ($col + 0.5)), ($g.T + $g.strip + $g.cell * ($row + 0.5)))
 }
-function Cat($g, $i, $n) { return @(($g.L + $g.W / $n * ($i + 0.5)), ($g.T + $g.strip / 2)) }
+function CatAt($g, $i, $n) { return @(($g.L + $g.W / $n * ($i + 0.5)), ($g.T + $g.strip / 2)) }
 function BarAt($g, $b) {
   $w = @(1.5, 1, 1, 1, 1.5); $x = 0; for ($k = 0; $k -lt $b; $k++) { $x += $w[$k] }
   return @(($g.L + $g.W * ($x + $w[$b] / 2) / 6.0), ($g.T + $g.H - $g.bar / 2))
 }
 function Hex($s) { if (-not $s) { return "" }; return (($s.EnumerateRunes() | ForEach-Object { "U+{0:X}" -f $_.Value }) -join " ") }
-function TapAt($p) { Click $p[0] $p[1] }
+function TapAt($p) { Click $p[0] $p[1]; Start-Sleep -Milliseconds 150 }
 
 Setup
 $kl = StartKeylog
@@ -48,10 +48,10 @@ TapAt (CellAt $g 0)
 Log "e3 tap top-left after scrolling two rows: [$(Hex (TypedText))] (expected item $(2 * $g.cols) of the smileys appended)"
 
 # Food category, first item.
-TapAt (Cat $g 4 10)
+TapAt (CatAt $g 4 10)
 TapAt (CellAt $g 0)
 Log "e4 food first item: [$(Hex (TypedText))] (expected U+1F347 appended)"
-TapAt (Cat $g 0 10)
+TapAt (CatAt $g 0 10)
 Shot "e03_recents"
 
 # Kaomoji page.
@@ -66,7 +66,7 @@ Shot "e04_kaomoji"
 TapAt (BarAt $g 3)
 TapAt (CellAt $g 1)
 Log "e6 symbol 1?# second: [$(TypedText)] (expected ? appended)"
-TapAt (Cat $g 7 8)
+TapAt (CatAt $g 7 8)
 TapAt (CellAt $g 0)
 Log "e7 full-width first: [$(TypedText)] (expected U+FF10 appended: [$(Hex (TypedText))])"
 Shot "e05_symbol"
