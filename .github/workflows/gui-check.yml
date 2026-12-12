@@ -1,0 +1,14 @@
+name: GUI check (temporary)
+on:
+  push:
+    branches: [feat/reconversion]
+jobs:
+  gui:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - shell: pwsh
+        run: ./.github/gui-check/scenario-reconversion.ps1
