@@ -1,10 +1,22 @@
 //! Thin SendInput layer. Owner: worker A. Interface is fixed.
 
 use crate::action::Output;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+};
+
+/// `WM_IME_CONTROL`.
+const WM_IME_CONTROL: u32 = 0x0283;
+/// `IMC_SETOPENSTATUS` (wParam of `WM_IME_CONTROL`).
+const IMC_SETOPENSTATUS: usize = 0x0006;
+/// How long to wait for the target application to answer the IME request.
+const IME_TIMEOUT_MS: u32 = 100;
 
 /// `VK_LEFT` (arrow left).
 const VK_LEFT: u16 = 0x25;
@@ -18,6 +30,8 @@ const VK_OEM_COMMA: u16 = 0xBC;
 const VK_OEM_PERIOD: u16 = 0xBE;
 /// `VK_OEM_2` ('/' unshifted, '?' shifted on a JIS/ANSI keyboard).
 const VK_OEM_2: u16 = 0xBF;
+/// `VK_LWIN` (left Windows key).
+const VK_LWIN: u16 = 0x5B;
 /// `VK_SHIFT` (left shift).
 const VK_SHIFT: u16 = 0x10;
 /// `VK_1` ('1' unshifted, '!' shifted).
@@ -67,6 +81,31 @@ pub fn emit(output: &Output) {
     }
     // A short return means input was blocked (UIPI); nothing to recover here.
     let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// Opens or closes the IME of the foreground window. The keyboard window
+/// never takes focus, so the foreground window is the typing target.
+/// Failures (no foreground window, hung target) are ignored.
+pub fn set_ime_open(open: bool) {
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_invalid() {
+            return;
+        }
+        let ime = ImmGetDefaultIMEWnd(foreground);
+        if ime.is_invalid() {
+            return;
+        }
+        let _ = SendMessageTimeoutW(
+            ime,
+            WM_IME_CONTROL,
+            WPARAM(IMC_SETOPENSTATUS),
+            LPARAM(open as isize),
+            SMTO_ABORTIFHUNG,
+            IME_TIMEOUT_MS,
+            None,
+        );
+    }
 }
 
 /// Pure translation from an [`Output`] to the `INPUT` events that produce it.
@@ -123,6 +162,12 @@ pub fn build_inputs(output: &Output) -> Vec<INPUT> {
                 inputs.push(key_input(*vk, down_flags));
                 inputs.push(key_input(*vk, up_flags));
             }
+        }
+        Output::EmojiPicker => {
+            inputs.push(key_input(VK_LWIN, NO_FLAGS));
+            inputs.push(key_input(VK_OEM_PERIOD, NO_FLAGS));
+            inputs.push(key_input(VK_OEM_PERIOD, KEYEVENTF_KEYUP));
+            inputs.push(key_input(VK_LWIN, KEYEVENTF_KEYUP));
         }
         Output::SwitchTab(_) => {}
     }
@@ -188,6 +233,24 @@ mod tests {
             .map(|i| key_of(i).dwFlags.contains(KEYEVENTF_KEYUP))
             .collect();
         assert_eq!(flags, vec![false, false, true, true]);
+    }
+
+    #[test]
+    fn emoji_picker_sends_win_period() {
+        let inputs = build_inputs(&Output::EmojiPicker);
+        let events: Vec<(u16, bool)> = inputs
+            .iter()
+            .map(|i| (key_of(i).wVk.0, key_of(i).dwFlags.contains(KEYEVENTF_KEYUP)))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (VK_LWIN, false),
+                (VK_OEM_PERIOD, false),
+                (VK_OEM_PERIOD, true),
+                (VK_LWIN, true),
+            ]
+        );
     }
 
     #[test]

@@ -15,6 +15,9 @@ const VK_LEFT: u16 = 0x25;
 /// `VK_RIGHT` (arrow right).
 const VK_RIGHT: u16 = 0x27;
 
+/// System tab identifier of the emoji tab.
+const EMOJI_TAB: &str = "emoji_tab";
+
 /// One unit of output produced by pressing a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
@@ -26,6 +29,8 @@ pub enum Output {
     Vk { vk: u16, count: u32 },
     /// Switch the keyboard to the layout with this identifier.
     SwitchTab(String),
+    /// Open the Windows emoji picker (Win + `.`).
+    EmojiPicker,
 }
 
 /// Converts a custard action into outputs. `language` is the layout's
@@ -59,12 +64,14 @@ pub fn plan_action(action: &Action, language: &str) -> Vec<Output> {
             identifier,
         } => match crate::layout::resolve_tab(tab_type, identifier) {
             Some(id) => vec![Output::SwitchTab(id.to_string())],
+            // No bundled emoji tab yet: fall back to the system picker.
+            None if tab_type == "system" && identifier == EMOJI_TAB => {
+                vec![Output::EmojiPicker]
+            }
             None => Vec::new(),
         },
-        Action::ToggleCursorBar | Action::Unknown => {
-            // TODO(M2)
-            Vec::new()
-        }
+        // Handled by the long-press engine; a plain press does nothing.
+        Action::ToggleCursorBar | Action::Unknown => Vec::new(),
     }
 }
 
@@ -188,6 +195,24 @@ mod tests {
             plan_action(&action, "en_US"),
             vec![Output::SwitchTab("gboard_en_lower".to_string())]
         );
+    }
+
+    #[test]
+    fn move_tab_emoji_opens_picker() {
+        let action = Action::MoveTab {
+            tab_type: "system".to_string(),
+            identifier: "emoji_tab".to_string(),
+        };
+        assert_eq!(plan_action(&action, "ja_JP"), vec![Output::EmojiPicker]);
+    }
+
+    #[test]
+    fn move_tab_unknown_system_tab_is_empty() {
+        let action = Action::MoveTab {
+            tab_type: "system".to_string(),
+            identifier: "mystery_tab".to_string(),
+        };
+        assert!(plan_action(&action, "ja_JP").is_empty());
     }
 
     #[test]
