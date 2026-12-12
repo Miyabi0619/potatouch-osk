@@ -18,6 +18,10 @@ pub const FLICK_THRESHOLD_RANGE: (f64, f64) = (1.0, 10.0);
 pub const LONGPRESS_RANGE: (u32, u32) = (200, 1000);
 /// Window scale range in percent.
 pub const SCALE_RANGE: (u32, u32) = (70, 200);
+/// Flick keyboard mode (`mode`).
+pub const MODE_FLICK: &str = "flick";
+/// Full keyboard mode (`mode`).
+pub const MODE_FULL: &str = "full";
 
 /// Default flick distance in millimetres.
 const DEFAULT_FLICK_THRESHOLD_MM: f64 = 3.0;
@@ -50,6 +54,9 @@ pub struct Config {
     pub window_scale_percent: u32,
     /// Start with Windows (mirrors the `HKCU\...\Run` value).
     pub startup: bool,
+    /// Keyboard shown on the next launch: `MODE_FLICK` or `MODE_FULL`.
+    #[serde(default = "default_mode")]
+    pub mode: String,
     /// Last window position (left edge, screen pixels).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_x: Option<i32>,
@@ -71,6 +78,7 @@ impl Default for Config {
             show_flick_guide: true,
             window_scale_percent: DEFAULT_SCALE_PERCENT,
             startup: true,
+            mode: default_mode(),
             window_x: None,
             window_y: None,
             last_tab: None,
@@ -91,6 +99,10 @@ impl Config {
         self.window_scale_percent = self
             .window_scale_percent
             .clamp(SCALE_RANGE.0, SCALE_RANGE.1);
+        // An unknown mode falls back to the flick keyboard.
+        if self.mode != MODE_FLICK && self.mode != MODE_FULL {
+            self.mode = default_mode();
+        }
     }
 
     /// Parses TOML text. Unparsable text yields the defaults.
@@ -121,6 +133,11 @@ impl Config {
         let text = self.to_toml().map_err(io::Error::other)?;
         write_atomic(&path, &text)
     }
+}
+
+/// Default keyboard mode: the flick keyboard.
+fn default_mode() -> String {
+    MODE_FLICK.to_string()
 }
 
 /// Rounds a distance to one decimal and clamps it. Non-finite values become
@@ -164,6 +181,7 @@ mod tests {
         assert!(config.show_flick_guide);
         assert_eq!(config.window_scale_percent, 100);
         assert!(config.startup);
+        assert_eq!(config.mode, MODE_FLICK);
         assert_eq!(config.window_x, None);
         assert_eq!(config.window_y, None);
         assert_eq!(config.last_tab, None);
@@ -223,6 +241,7 @@ mod tests {
             show_flick_guide: false,
             window_scale_percent: 130,
             startup: false,
+            mode: MODE_FULL.to_string(),
             window_x: Some(-1920),
             window_y: Some(420),
             last_tab: Some("gboard_en_lower".to_string()),
@@ -256,6 +275,15 @@ mod tests {
     fn unknown_fields_are_ignored() {
         let config = Config::parse("future_option = \"x\"\nmultitap = false\n");
         assert!(!config.multitap);
+    }
+
+    #[test]
+    fn mode_falls_back_to_flick() {
+        assert_eq!(Config::parse("mode = \"unknown\"\n").mode, MODE_FLICK);
+        assert_eq!(Config::parse("mode = \"full\"\n").mode, MODE_FULL);
+        assert_eq!(Config::parse("mode = \"flick\"\n").mode, MODE_FLICK);
+        // A missing field gives the default.
+        assert_eq!(Config::parse("multitap = false\n").mode, MODE_FLICK);
     }
 
     #[test]

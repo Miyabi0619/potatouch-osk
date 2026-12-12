@@ -1,6 +1,7 @@
 //! Thin SendInput layer. Owner: worker A. Interface is fixed.
 
 use crate::action::Output;
+use crate::fullkb::KeyChord;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -80,6 +81,19 @@ pub fn emit(output: &Output) {
         return;
     }
     // A short return means input was blocked (UIPI); nothing to recover here.
+    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// Emits one chord of the full keyboard via a single SendInput call: the
+/// modifier keys, then the key itself. A chord is one logical key stroke, so
+/// it must not be split over several calls. A short return means input was
+/// blocked (UIPI); nothing to recover here.
+#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+pub fn send_chord(chord: &KeyChord) {
+    let inputs = build_chord_inputs(chord);
+    if inputs.is_empty() {
+        return;
+    }
     let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
@@ -174,6 +188,33 @@ pub fn build_inputs(output: &Output) -> Vec<INPUT> {
     inputs
 }
 
+/// Pure translation from a [`KeyChord`] to the `INPUT` events that produce it:
+/// modifiers down in the chord's order, the key down and up, then the
+/// modifiers up in reverse order. Kept separate from [`send_chord`] so it can
+/// be unit-tested without Win32.
+#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+pub fn build_chord_inputs(chord: &KeyChord) -> Vec<INPUT> {
+    let (down_flags, up_flags) = if chord.extended {
+        (
+            KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+        )
+    } else {
+        (NO_FLAGS, KEYEVENTF_KEYUP)
+    };
+
+    let mut inputs = Vec::with_capacity(chord.modifiers.len() * 2 + 2);
+    for vk in &chord.modifiers {
+        inputs.push(key_input(*vk, NO_FLAGS));
+    }
+    inputs.push(key_input(chord.vk, down_flags));
+    inputs.push(key_input(chord.vk, up_flags));
+    for vk in chord.modifiers.iter().rev() {
+        inputs.push(key_input(*vk, KEYEVENTF_KEYUP));
+    }
+    inputs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +303,56 @@ mod tests {
             assert!(ki.dwFlags.contains(KEYEVENTF_UNICODE));
             assert_eq!(ki.wScan, 0x3042);
         }
+    }
+
+    #[test]
+    fn shift_chord_holds_shift_around_the_key() {
+        let chord = KeyChord {
+            modifiers: vec![crate::fullkb::VK_SHIFT],
+            vk: 0x41,
+            extended: false,
+        };
+        let inputs = build_chord_inputs(&chord);
+        let events: Vec<(u16, bool)> = inputs
+            .iter()
+            .map(|i| {
+                let ki = key_of(i);
+                (ki.wVk.0, ki.dwFlags.contains(KEYEVENTF_KEYUP))
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (crate::fullkb::VK_SHIFT, false),
+                (0x41, false),
+                (0x41, true),
+                (crate::fullkb::VK_SHIFT, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn chord_with_two_modifiers_releases_them_in_reverse() {
+        let chord = KeyChord {
+            modifiers: vec![crate::fullkb::VK_SHIFT, crate::fullkb::VK_CONTROL],
+            vk: 0x41,
+            extended: true,
+        };
+        let inputs = build_chord_inputs(&chord);
+        let events: Vec<(u16, KEYBD_EVENT_FLAGS)> = inputs
+            .iter()
+            .map(|i| (key_of(i).wVk.0, key_of(i).dwFlags))
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                (crate::fullkb::VK_SHIFT, NO_FLAGS),
+                (crate::fullkb::VK_CONTROL, NO_FLAGS),
+                (0x41, KEYEVENTF_EXTENDEDKEY),
+                (0x41, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                (crate::fullkb::VK_CONTROL, KEYEVENTF_KEYUP),
+                (crate::fullkb::VK_SHIFT, KEYEVENTF_KEYUP),
+            ]
+        );
     }
 }

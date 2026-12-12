@@ -31,8 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::action::Output;
 use crate::compose::Composer;
-use crate::config::Config;
+use crate::config::{Config, MODE_FLICK, MODE_FULL};
 use crate::flick::{self, FlickDir};
+use crate::fullkb::Sticky;
 use crate::ime;
 use crate::layout::{self, Key, Layout, Variation};
 use crate::longpress::{self, Fire, Hold, Kind, Release};
@@ -80,6 +81,35 @@ const DISABLED_FEEDBACK: [FEEDBACK_TYPE; 7] = [
     FEEDBACK_GESTURE_PRESSANDTAP,
 ];
 
+/// Which keyboard family the window shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    /// The flick keyboard (the layout tabs).
+    Flick,
+    /// The JIS full keyboard.
+    Full,
+}
+
+impl Mode {
+    /// The `config.mode` value stored for `self`.
+    #[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+    fn as_config(self) -> &'static str {
+        match self {
+            Mode::Flick => MODE_FLICK,
+            Mode::Full => MODE_FULL,
+        }
+    }
+
+    /// Mode for a stored `config.mode` value. Unknown values give `Flick`.
+    fn from_config(mode: &str) -> Self {
+        if mode == MODE_FULL {
+            Mode::Full
+        } else {
+            Mode::Flick
+        }
+    }
+}
+
 /// A pointer that is holding down a key.
 struct KeyPointer {
     id: u32,
@@ -120,6 +150,12 @@ struct App {
     drag: Option<Drag>,
     /// Whether the long-press timer currently exists.
     timer_armed: bool,
+    /// Which keyboard family is shown.
+    #[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+    mode: Mode,
+    /// Sticky modifier latches of the full keyboard.
+    #[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+    sticky: Sticky,
     /// User settings and the state restored on the next launch.
     config: Config,
     /// `config` changed since it was last written to disk.
@@ -131,6 +167,7 @@ impl App {
         let mut config = Config::load();
         // The registry is the truth for "start with Windows".
         config.startup = startup::is_enabled();
+        let mode = Mode::from_config(&config.mode);
 
         let layouts = layout::builtin();
         let find = |identifier: &str| {
@@ -152,6 +189,8 @@ impl App {
             pointers: Vec::new(),
             drag: None,
             timer_armed: false,
+            mode,
+            sticky: Sticky::default(),
             config,
             config_dirty: false,
         }
@@ -253,6 +292,53 @@ pub(crate) fn set_multitap(on: bool) {
 /// A copy of the current settings.
 pub(crate) fn config() -> Config {
     APP.with(|app| app.borrow().config.clone())
+}
+
+/// Which keyboard family is shown.
+#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+pub(crate) fn mode() -> Mode {
+    APP.with(|app| app.borrow().mode)
+}
+
+/// Switches between the flick and full keyboards and saves the choice. The
+/// window geometry is not touched yet; the sticky modifiers are cleared so a
+/// latch cannot leak into the other keyboard.
+#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+pub(crate) fn set_mode(mode: Mode) {
+    let changed = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if app.mode == mode {
+            return false;
+        }
+        app.mode = mode;
+        app.sticky.reset();
+        true
+    });
+    if !changed {
+        return;
+    }
+
+    // The borrow is released: saving writes the file and invalidating re-enters
+    // the window procedure.
+    remember_mode(mode);
+    let hwnd = keyboard_hwnd();
+    if !hwnd.is_invalid() {
+        invalidate(hwnd);
+    }
+}
+
+/// Stores the last used keyboard mode in the settings and writes it out.
+#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+fn remember_mode(mode: Mode) {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let text = mode.as_config();
+        if app.config.mode != text {
+            app.config.mode = text.to_string();
+            app.config_dirty = true;
+        }
+    });
+    flush_config();
 }
 
 /// Applies settings from the settings dialog and saves them. The remembered
