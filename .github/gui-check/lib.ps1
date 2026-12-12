@@ -150,7 +150,7 @@ function FlickKey($x, $y, $w, $h, $cols, $rows) {
   $r = Rect $script:kb; $fw = $r.R - $r.L; $fh = $r.B - $r.T - 28
   return @(($r.L + $fw * ($x + $w / 2.0) / $cols), ($r.T + 28 + $fh * ($y + $h / 2.0) / $rows))
 }
-function Move($x, $y) {
+function MoveTo($x, $y) {
   $script:tx = [int]$x; $script:ty = [int]$y
   if ($script:touch) { [W]::Touch($script:tx, $script:ty, 0x20006) | Out-Null } else { [W]::SetCursorPos($script:tx, $script:ty) | Out-Null }
 }

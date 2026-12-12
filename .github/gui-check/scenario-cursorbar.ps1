@@ -18,7 +18,7 @@ Log "c2 space tap: [$(TypedText)] (expected 'qwerty ')"
 # Long press space, then drag left 4 steps of 4 mm (about 15 px at 96 dpi).
 $n = KeyCount
 Down $space[0] $space[1]; Hold 700
-for ($d = 3; $d -le 66; $d += 3) { Move ($space[0] - $d) $space[1]; Start-Sleep -Milliseconds 25 }
+for ($d = 3; $d -le 66; $d += 3) { MoveTo ($space[0] - $d) $space[1]; Start-Sleep -Milliseconds 25 }
 Hold 300
 Shot "c02_dragging"
 Up; Start-Sleep -Milliseconds 300
@@ -30,7 +30,7 @@ Log "c4 z after moving left: [$(TypedText)] (expected 'qwertz y' style: z four c
 # Drag right 2 steps, then type x.
 $n = KeyCount
 Down $space[0] $space[1]; Hold 700
-for ($d = 3; $d -le 33; $d += 3) { Move ($space[0] + $d) $space[1]; Start-Sleep -Milliseconds 25 }
+for ($d = 3; $d -le 33; $d += 3) { MoveTo ($space[0] + $d) $space[1]; Start-Sleep -Milliseconds 25 }
 Hold 200; Up; Start-Sleep -Milliseconds 300
 Log "c5 long press + drag right 33 px: keys=[$(KeysSince $n)] (expected two 39 = Right)"
 $x = FlickKey 5 2 2 1 20 4
@@ -40,8 +40,8 @@ Log "c6 x after moving right: [$(TypedText)]"
 # Drag left then back to the start: the net move is zero.
 $n = KeyCount
 Down $space[0] $space[1]; Hold 700
-for ($d = 3; $d -le 45; $d += 3) { Move ($space[0] - $d) $space[1]; Start-Sleep -Milliseconds 25 }
-for ($d = 45; $d -ge 0; $d -= 3) { Move ($space[0] - $d) $space[1]; Start-Sleep -Milliseconds 25 }
+for ($d = 3; $d -le 45; $d += 3) { MoveTo ($space[0] - $d) $space[1]; Start-Sleep -Milliseconds 25 }
+for ($d = 45; $d -ge 0; $d -= 3) { MoveTo ($space[0] - $d) $space[1]; Start-Sleep -Milliseconds 25 }
 Hold 200; Up; Start-Sleep -Milliseconds 300
 Log "c7 drag left 45 px and back: keys=[$(KeysSince $n)] (expected three 37 then three 39)"
 Shot "c03_done"
