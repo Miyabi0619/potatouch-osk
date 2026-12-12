@@ -78,6 +78,8 @@ const GRIP: D2D1_COLOR_F = rgb(0x9A, 0xA0, 0xA6);
 /// [`KEY_SELECTED`].
 const KEY_LOCKED: D2D1_COLOR_F = rgb(0x1A, 0x73, 0xE8);
 
+/// Label of the space key while it moves the cursor.
+const CURSOR_BAR_LABEL: &str = "\u{2190}   \u{2192}";
 /// Segoe Fluent Icons "keyboard" glyph of the full-keyboard button.
 const KEYBOARD_GLYPH: &str = "\u{E765}";
 /// Icon size on the drag bar as a fraction of the bar height.
@@ -178,7 +180,9 @@ impl Renderer {
     /// are currently held down. `guide` is the key whose flick guide is
     /// shown, with the current flick direction. `bar_height` is the height
     /// in pixels of the drag bar above the key area. `popup` is the
-    /// long-press variation row, if one is open.
+    /// long-press variation row, if one is open. `cursor_bar` is the key
+    /// held as a cursor bar (long-pressed space), which shows arrows.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
         hwnd: HWND,
@@ -186,6 +190,7 @@ impl Renderer {
         pressed: &[usize],
         guide: Option<(usize, FlickDir)>,
         popup: Option<PopupView>,
+        cursor_bar: Option<usize>,
         bar_height: f32,
     ) {
         let mut client = RECT::default();
@@ -217,7 +222,7 @@ impl Renderer {
             bar_height,
             keys_height,
         };
-        if self.paint(layout, pressed, guide, popup, frame) {
+        if self.paint(layout, pressed, guide, popup, cursor_bar, frame) {
             self.drop_target();
         }
     }
@@ -386,6 +391,7 @@ impl Renderer {
         pressed: &[usize],
         guide: Option<(usize, FlickDir)>,
         popup: Option<PopupView>,
+        cursor_bar: Option<usize>,
         frame: Frame,
     ) -> bool {
         let (Some(target), Some(brushes), Some(text), Some(dwrite)) = (
@@ -411,6 +417,17 @@ impl Renderer {
 
             let brush = key_brush(brushes, entry, pressed.contains(&index));
             fill_rounded(target, brush, rect);
+            if cursor_bar == Some(index) {
+                draw_text(
+                    dwrite,
+                    target,
+                    &brushes.label,
+                    &text.main,
+                    CURSOR_BAR_LABEL,
+                    rect,
+                );
+                continue;
+            }
             draw_label(
                 target,
                 &brushes.label,

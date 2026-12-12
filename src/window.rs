@@ -1467,6 +1467,16 @@ fn active_popup(app: &App) -> Option<PopupView> {
     })
 }
 
+/// The key currently held as a cursor bar (its long press fired).
+fn active_cursor_bar(app: &App) -> Option<usize> {
+    let layout = &app.layouts[app.current];
+    app.pointers.iter().find_map(|pointer| {
+        let entry = layout.interface.keys.get(pointer.key)?;
+        (pointer.hold.fired && matches!(longpress::classify(&entry.key), Kind::CursorBar))
+            .then_some(pointer.key)
+    })
+}
+
 /// Paints the current layout with its pressed keys, flick guide and popup.
 unsafe fn paint(hwnd: HWND) {
     let mut paint_struct = PAINTSTRUCT::default();
@@ -1500,9 +1510,10 @@ unsafe fn paint(hwnd: HWND) {
             None
         };
         let popup = active_popup(app);
+        let cursor_bar = active_cursor_bar(app);
         let layout = &app.layouts[app.current];
         app.renderer
-            .draw(hwnd, layout, &pressed, guide, popup, bar_height);
+            .draw(hwnd, layout, &pressed, guide, popup, cursor_bar, bar_height);
     });
 
     let _ = EndPaint(hwnd, &paint_struct);
