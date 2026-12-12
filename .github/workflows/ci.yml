@@ -40,6 +40,24 @@ jobs:
           $sizeKb = (Get-Item $exe).Length / 1KB
           Write-Host ("potatouch.exe: {0:N1} KB" -f $sizeKb)
 
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" | Select-Object -First 1
+          }
+          & $iscc.FullName installer\potatouch.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | ForEach-Object { Write-Host ("{0}: {1:N1} KB" -f $_.Name, ($_.Length / 1KB)) }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: potatouch-setup
+          path: dist/*.exe
+
       - name: Prepare Python
         uses: actions/setup-python@v5
         with:
