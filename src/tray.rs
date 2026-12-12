@@ -24,6 +24,7 @@ const CMD_TOGGLE: i32 = 1;
 const CMD_QUIT: i32 = 2;
 const CMD_MULTITAP: i32 = 3;
 const CMD_SETTINGS: i32 = 4;
+const CMD_FULL_KEYBOARD: i32 = 5;
 
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -118,12 +119,25 @@ unsafe fn show_menu(hwnd: HWND) {
     } else {
         MF_STRING | MF_UNCHECKED
     };
+    let full = window::mode() == window::Mode::Full;
+    let full_flags = if full {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
     let mut built = AppendMenuW(menu, MF_STRING, CMD_TOGGLE as usize, w!("表示/非表示")).is_ok()
         && AppendMenuW(
             menu,
             multitap_flags,
             CMD_MULTITAP as usize,
             w!("ガラケー打ち"),
+        )
+        .is_ok()
+        && AppendMenuW(
+            menu,
+            full_flags,
+            CMD_FULL_KEYBOARD as usize,
+            w!("フルキーボード"),
         )
         .is_ok()
         && AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("設定...")).is_ok()
@@ -152,6 +166,14 @@ unsafe fn show_menu(hwnd: HWND) {
         match command.0 {
             CMD_TOGGLE => window::toggle(),
             CMD_MULTITAP => window::set_multitap(!window::multitap()),
+            CMD_FULL_KEYBOARD => {
+                window::set_mode(if full {
+                    window::Mode::Flick
+                } else {
+                    window::Mode::Full
+                });
+                window::show();
+            }
             CMD_SETTINGS => settings::open(),
             CMD_QUIT => {
                 window::flush_config();

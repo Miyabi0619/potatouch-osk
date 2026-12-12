@@ -88,7 +88,6 @@ pub fn emit(output: &Output) {
 /// modifier keys, then the key itself. A chord is one logical key stroke, so
 /// it must not be split over several calls. A short return means input was
 /// blocked (UIPI); nothing to recover here.
-#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
 pub fn send_chord(chord: &KeyChord) {
     let inputs = build_chord_inputs(chord);
     if inputs.is_empty() {
@@ -192,7 +191,6 @@ pub fn build_inputs(output: &Output) -> Vec<INPUT> {
 /// modifiers down in the chord's order, the key down and up, then the
 /// modifiers up in reverse order. Kept separate from [`send_chord`] so it can
 /// be unit-tested without Win32.
-#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
 pub fn build_chord_inputs(chord: &KeyChord) -> Vec<INPUT> {
     let (down_flags, up_flags) = if chord.extended {
         (
