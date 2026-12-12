@@ -33,11 +33,11 @@ use crate::action::Output;
 use crate::compose::Composer;
 use crate::config::{Config, MODE_FLICK, MODE_FULL};
 use crate::flick::{self, FlickDir};
-use crate::fullkb::Sticky;
+use crate::fullkb::{self, FullKind, KeyChord, Sticky};
 use crate::ime;
 use crate::layout::{self, Key, Layout, Variation};
 use crate::longpress::{self, Fire, Hold, Kind, Release};
-use crate::render::{PopupView, Renderer};
+use crate::render::{keyboard_button_rect, PopupView, Renderer};
 use crate::sender;
 use crate::startup;
 
@@ -57,6 +57,8 @@ const BAR_HEIGHT_DIP: i32 = 28;
 const KEYS_HEIGHT_DIP: i32 = 260;
 /// Gap between the window and the work area edge at startup, in DIPs.
 const SCREEN_MARGIN_DIP: i32 = 16;
+/// Height of the docked full keyboard as a percentage of the work area height.
+const FULL_HEIGHT_PERCENT: i64 = 40;
 /// The DPI Windows reports for 100% scaling.
 const BASE_DPI: u32 = 96;
 /// A window scale of 100 percent.
@@ -92,7 +94,6 @@ pub(crate) enum Mode {
 
 impl Mode {
     /// The `config.mode` value stored for `self`.
-    #[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
     fn as_config(self) -> &'static str {
         match self {
             Mode::Flick => MODE_FLICK,
@@ -130,6 +131,19 @@ struct KeyPointer {
     popup_pitch: f32,
 }
 
+/// A pointer that is holding down a key of the full keyboard.
+struct FullPointer {
+    id: u32,
+    /// `(row, col)` of the held key.
+    key: (usize, usize),
+    /// When the next repeat step is due; `None` for keys that do not repeat.
+    due: Option<u32>,
+    /// The chord sent when the repeat started. Repeats resend it so a one-shot
+    /// modifier keeps applying while the key is held. `Some` also means the
+    /// release must not send the key again.
+    chord: Option<KeyChord>,
+}
+
 /// A drag of the window by its top bar.
 #[derive(Clone, Copy)]
 struct Drag {
@@ -147,14 +161,14 @@ struct App {
     renderer: Renderer,
     composer: Composer,
     pointers: Vec<KeyPointer>,
+    /// Held keys of the full keyboard.
+    full_pointers: Vec<FullPointer>,
     drag: Option<Drag>,
     /// Whether the long-press timer currently exists.
     timer_armed: bool,
     /// Which keyboard family is shown.
-    #[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
     mode: Mode,
     /// Sticky modifier latches of the full keyboard.
-    #[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
     sticky: Sticky,
     /// User settings and the state restored on the next launch.
     config: Config,
@@ -187,6 +201,7 @@ impl App {
             current,
             renderer: Renderer::new(),
             pointers: Vec::new(),
+            full_pointers: Vec::new(),
             drag: None,
             timer_armed: false,
             mode,
@@ -250,26 +265,49 @@ pub(crate) fn toggle() {
     unsafe {
         if IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
-            // Hiding abandons any half-finished multi-tap and held keys.
+            // Hiding abandons any half-finished multi-tap, held keys and
+            // modifier latches.
             APP.with(|app| {
                 let mut app = app.borrow_mut();
                 app.composer.reset();
                 app.pointers.clear();
+                app.full_pointers.clear();
+                app.sticky.reset();
                 app.drag = None;
             });
             rearm_timer(hwnd);
             flush_config();
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            // Bring the IME in line with the layout that is now visible.
-            let open = APP.with(|app| {
-                let app = app.borrow();
-                ime::open_for_language(&app.layouts[app.current].language)
-            });
-            if let Some(open) = open {
-                sender::set_ime_open(open);
+            // The work area may have changed while hidden.
+            if mode() == Mode::Full {
+                dock(hwnd);
             }
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            sync_ime_with_layout();
         }
+    }
+}
+
+/// Shows the keyboard window if it is hidden.
+pub(crate) fn show() {
+    let hwnd = keyboard_hwnd();
+    if !hwnd.is_invalid() && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        toggle();
+    }
+}
+
+/// Brings the IME in line with the flick layout that is shown. The full
+/// keyboard leaves the IME alone, like a hardware keyboard.
+fn sync_ime_with_layout() {
+    let open = APP.with(|app| {
+        let app = app.borrow();
+        if app.mode != Mode::Flick {
+            return None;
+        }
+        ime::open_for_language(&app.layouts[app.current].language)
+    });
+    if let Some(open) = open {
+        sender::set_ime_open(open);
     }
 }
 
@@ -295,15 +333,15 @@ pub(crate) fn config() -> Config {
 }
 
 /// Which keyboard family is shown.
-#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
 pub(crate) fn mode() -> Mode {
     APP.with(|app| app.borrow().mode)
 }
 
 /// Switches between the flick and full keyboards and saves the choice. The
-/// window geometry is not touched yet; the sticky modifiers are cleared so a
-/// latch cannot leak into the other keyboard.
-#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
+/// full keyboard docks to the bottom of the work area; the flick keyboard goes
+/// back to its remembered floating position. Held keys, the multi-tap state
+/// and the sticky modifiers are cleared so nothing leaks into the other
+/// keyboard.
 pub(crate) fn set_mode(mode: Mode) {
     let changed = APP.with(|app| {
         let mut app = app.borrow_mut();
@@ -312,23 +350,38 @@ pub(crate) fn set_mode(mode: Mode) {
         }
         app.mode = mode;
         app.sticky.reset();
+        app.composer.reset();
+        app.pointers.clear();
+        app.full_pointers.clear();
+        app.drag = None;
         true
     });
     if !changed {
         return;
     }
 
-    // The borrow is released: saving writes the file and invalidating re-enters
-    // the window procedure.
+    // The borrow is released: saving writes the file, and moving or
+    // invalidating the window re-enters the window procedure.
     remember_mode(mode);
     let hwnd = keyboard_hwnd();
-    if !hwnd.is_invalid() {
-        invalidate(hwnd);
+    if hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        let _ = ReleaseCapture();
+        match mode {
+            Mode::Full => dock(hwnd),
+            Mode::Flick => restore_floating(hwnd),
+        }
+    }
+    rearm_timer(hwnd);
+    invalidate(hwnd);
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        sync_ime_with_layout();
     }
 }
 
 /// Stores the last used keyboard mode in the settings and writes it out.
-#[allow(dead_code)] // TODO(M5): used once the full keyboard UI (step B/C) is wired up.
 fn remember_mode(mode: Mode) {
     APP.with(|app| {
         let mut app = app.borrow_mut();
@@ -350,6 +403,7 @@ pub(crate) fn apply_config(mut new: Config) {
         new.window_x = app.config.window_x;
         new.window_y = app.config.window_y;
         new.last_tab = app.config.last_tab.clone();
+        new.mode = app.config.mode.clone();
 
         if app.composer.multitap() != new.multitap {
             app.composer.set_multitap(new.multitap);
@@ -472,6 +526,10 @@ fn initial_bounds(dpi: u32, config: &Config) -> Result<(i32, i32, i32, i32)> {
         )?;
     }
 
+    if Mode::from_config(&config.mode) == Mode::Full {
+        return Ok(docked_bounds(work));
+    }
+
     let (width, height) = window_size_px(dpi, config.window_scale_percent);
     if let (Some(x), Some(y)) = (config.window_x, config.window_y) {
         if let Some((x, y)) = unsafe { clamp_into_nearest_work_area(x, y, width, height) } {
@@ -483,6 +541,88 @@ fn initial_bounds(dpi: u32, config: &Config) -> Result<(i32, i32, i32, i32)> {
     let x = clamp_origin(work.right - margin - width, width, work.left, work.right);
     let y = clamp_origin(work.bottom - margin - height, height, work.top, work.bottom);
     Ok((x, y, width, height))
+}
+
+/// Bounds of the docked full keyboard in `work`: full width, at the bottom,
+/// [`FULL_HEIGHT_PERCENT`] of the work area height.
+fn docked_bounds(work: RECT) -> (i32, i32, i32, i32) {
+    let width = work.right - work.left;
+    let work_height = (work.bottom - work.top) as i64;
+    let height = ((work_height * FULL_HEIGHT_PERCENT + 50) / 100) as i32;
+    (work.left, work.bottom - height, width, height)
+}
+
+/// Work area of the monitor `hwnd` is on.
+unsafe fn work_area_of(hwnd: HWND) -> Option<RECT> {
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    GetMonitorInfoW(monitor, &mut info)
+        .as_bool()
+        .then_some(info.rcWork)
+}
+
+/// Moves and resizes the window to the docked full-keyboard bounds on the
+/// monitor it is on.
+unsafe fn dock(hwnd: HWND) {
+    let Some(work) = work_area_of(hwnd) else {
+        return;
+    };
+    set_bounds(hwnd, docked_bounds(work));
+}
+
+/// Moves and resizes the window to the floating flick size at the remembered
+/// position, or the bottom-right corner of its monitor's work area.
+unsafe fn restore_floating(hwnd: HWND) {
+    let Some(work) = work_area_of(hwnd) else {
+        return;
+    };
+    let dpi = dpi_of(hwnd);
+    let (width, height) = window_size_px(dpi, scale_percent_setting());
+    let remembered = APP.with(|app| {
+        let app = app.borrow();
+        (app.config.window_x, app.config.window_y)
+    });
+    let position = match remembered {
+        (Some(x), Some(y)) => clamp_into_nearest_work_area(x, y, width, height),
+        _ => None,
+    };
+    let (x, y) = position.unwrap_or_else(|| {
+        let margin = scale(SCREEN_MARGIN_DIP, dpi);
+        (
+            clamp_origin(work.right - margin - width, width, work.left, work.right),
+            clamp_origin(work.bottom - margin - height, height, work.top, work.bottom),
+        )
+    });
+    set_bounds(hwnd, (x, y, width, height));
+}
+
+/// Moves and resizes the window when its bounds differ from `bounds`.
+unsafe fn set_bounds(hwnd: HWND, bounds: (i32, i32, i32, i32)) {
+    let (x, y, width, height) = bounds;
+    let mut window = RECT::default();
+    if GetWindowRect(hwnd, &mut window).is_ok()
+        && (
+            window.left,
+            window.top,
+            window.right - window.left,
+            window.bottom - window.top,
+        ) == bounds
+    {
+        return;
+    }
+    // The borrow is not held: SetWindowPos sends WM_SIZE.
+    let _ = SetWindowPos(
+        hwnd,
+        None,
+        x,
+        y,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    );
 }
 
 /// Clamps a `width` x `height` window at `(x, y)` into the work area of the
@@ -517,6 +657,11 @@ unsafe fn clamp_into_nearest_work_area(
 /// Resizes the window to the configured scale at its current DPI, keeping
 /// its top-left corner and then moving it back inside the work area.
 unsafe fn apply_size(hwnd: HWND) {
+    if mode() == Mode::Full {
+        dock(hwnd);
+        invalidate(hwnd);
+        return;
+    }
     let (width, height) = window_size_px(dpi_of(hwnd), scale_percent_setting());
     let mut window = RECT::default();
     if GetWindowRect(hwnd, &mut window).is_err() {
@@ -569,6 +714,10 @@ fn persistent_tab(identifier: &str) -> &str {
 /// Moves the window back inside the work area of the monitor it is on,
 /// keeping its size.
 unsafe fn clamp_to_work_area(hwnd: HWND) {
+    if mode() == Mode::Full {
+        dock(hwnd);
+        return;
+    }
     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     let mut info = MONITORINFO {
         cbSize: core::mem::size_of::<MONITORINFO>() as u32,
@@ -674,6 +823,7 @@ unsafe extern "system" fn wnd_proc(
             // Like the other pointer messages, the id is in `wparam`.
             let id = pointer_id(wparam);
             let _ = remove_pointer(id);
+            let _ = remove_full_pointer(id);
             if end_drag(id) {
                 remember_position(hwnd);
             }
@@ -695,7 +845,11 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            apply_suggested_rect(hwnd, lparam);
+            if mode() == Mode::Full {
+                dock(hwnd);
+            } else {
+                apply_suggested_rect(hwnd, lparam);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
@@ -751,7 +905,7 @@ unsafe fn capture_if_mouse(hwnd: HWND, id: u32) {
 unsafe fn release_capture_if_idle(hwnd: HWND) {
     let idle = APP.with(|app| {
         let app = app.borrow();
-        app.pointers.is_empty() && app.drag.is_none()
+        app.pointers.is_empty() && app.full_pointers.is_empty() && app.drag.is_none()
     });
     if idle && GetCapture() == hwnd {
         let _ = ReleaseCapture();
@@ -775,8 +929,17 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let keys_height = (client.bottom - client.top - bar) as f32;
 
     let id = pointer_id(wparam);
+    if mode() == Mode::Full {
+        full_pointer_down(hwnd, id, point, &client);
+        return;
+    }
     if point.y < bar {
-        start_drag(hwnd, id, screen);
+        let button = keyboard_button_rect(bar as f32);
+        if (point.x as f32) < button.x + button.w {
+            set_mode(Mode::Full);
+        } else {
+            start_drag(hwnd, id, screen);
+        }
         return;
     }
 
@@ -820,6 +983,71 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     });
     capture_if_mouse(hwnd, id);
     rearm_timer(hwnd);
+    invalidate(hwnd);
+}
+
+/// Starts holding the full-keyboard key under `point` (client pixels).
+/// Modifiers, ordinary keys and the flick switch act on release; BackSpace
+/// and the arrows also repeat while held.
+unsafe fn full_pointer_down(hwnd: HWND, id: u32, point: POINT, client: &RECT) {
+    let width = (client.right - client.left) as f32;
+    let height = (client.bottom - client.top) as f32;
+    let Some(key) = fullkb::hit_test(point.x as f32, point.y as f32, width, height) else {
+        return;
+    };
+    let repeats = fullkb::key_at(key.0, key.1).is_some_and(|k| k.repeats());
+
+    let now = GetTickCount();
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let due = repeats.then(|| now.wrapping_add(app.config.longpress_ms));
+        app.full_pointers.push(FullPointer {
+            id,
+            key,
+            due,
+            chord: None,
+        });
+    });
+    capture_if_mouse(hwnd, id);
+    rearm_timer(hwnd);
+    invalidate(hwnd);
+}
+
+/// Removes a held full-keyboard key. Returns it, if the pointer held one.
+fn remove_full_pointer(id: u32) -> Option<FullPointer> {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let position = app
+            .full_pointers
+            .iter()
+            .position(|pointer| pointer.id == id)?;
+        Some(app.full_pointers.remove(position))
+    })
+}
+
+/// Releases a held full-keyboard key: sends it (with the latched modifiers),
+/// toggles a modifier latch or switches back to the flick keyboard.
+unsafe fn full_pointer_up(hwnd: HWND, pointer: FullPointer) {
+    let Some(key) = fullkb::key_at(pointer.key.0, pointer.key.1) else {
+        return;
+    };
+    // A repeating key that already fired was sent while held.
+    if pointer.chord.is_none() {
+        match key.kind {
+            FullKind::Key { vk, extended } => {
+                let chord = APP.with(|app| app.borrow_mut().sticky.press_key(vk, extended));
+                // The borrow is released: emitting input must not run under it.
+                sender::send_chord(&chord);
+            }
+            FullKind::Modifier(m) => APP.with(|app| app.borrow_mut().sticky.tap_modifier(m)),
+            FullKind::SwitchToFlick => {
+                set_mode(Mode::Flick);
+                return;
+            }
+        }
+    }
+    rearm_timer(hwnd);
+    release_capture_if_idle(hwnd);
     invalidate(hwnd);
 }
 
@@ -956,6 +1184,11 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
 
+    if let Some(pointer) = remove_full_pointer(id) {
+        full_pointer_up(hwnd, pointer);
+        return;
+    }
+
     let Some(pointer) = remove_pointer(id) else {
         return;
     };
@@ -1044,6 +1277,15 @@ fn switch_tab(identifier: &str) -> Option<bool> {
 /// Runs the due part of every held key's long press.
 unsafe fn on_timer(hwnd: HWND) {
     let now = GetTickCount();
+    let chords = full_due_chords(now);
+    if !chords.is_empty() {
+        // The borrow is released: emitting input must not run under it.
+        for chord in &chords {
+            sender::send_chord(chord);
+        }
+        // A one-shot modifier may have been used up.
+        invalidate(hwnd);
+    }
     let mut client = RECT::default();
     let mut origin = POINT::default();
     if GetClientRect(hwnd, &mut client).is_err() || !ScreenToClient(hwnd, &mut origin).as_bool() {
@@ -1113,6 +1355,39 @@ unsafe fn on_timer(hwnd: HWND) {
     }
 }
 
+/// Advances every held full-keyboard key whose repeat is due and returns the
+/// chords to send. The first step latches the chord (using up one-shot
+/// modifiers); later steps resend it.
+fn full_due_chords(now: u32) -> Vec<KeyChord> {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let mut chords = Vec::new();
+        for pointer in app.full_pointers.iter_mut() {
+            let Some(due) = pointer.due else {
+                continue;
+            };
+            if !longpress::is_due(now, due) {
+                continue;
+            }
+            if pointer.chord.is_none() {
+                let Some(FullKind::Key { vk, extended }) =
+                    fullkb::key_at(pointer.key.0, pointer.key.1).map(|key| key.kind)
+                else {
+                    pointer.due = None;
+                    continue;
+                };
+                pointer.chord = Some(app.sticky.press_key(vk, extended));
+            }
+            if let Some(chord) = &pointer.chord {
+                chords.push(chord.clone());
+            }
+            pointer.due = Some(now.wrapping_add(longpress::LONGPRESS_REPEAT_MS));
+        }
+        chords
+    })
+}
+
 /// Whether the key has at least one flick variation.
 fn has_flick(key: &layout::Key) -> bool {
     matches!(key, layout::Key::Custom(custom)
@@ -1128,7 +1403,10 @@ fn rearm_timer(hwnd: HWND) {
     let (delay, armed) = APP.with(|app| {
         let app = app.borrow();
         let delay = longpress::next_delay(
-            app.pointers.iter().filter_map(|pointer| pointer.hold.due),
+            app.pointers
+                .iter()
+                .filter_map(|pointer| pointer.hold.due)
+                .chain(app.full_pointers.iter().filter_map(|pointer| pointer.due)),
             now,
         );
         (delay, app.timer_armed)
@@ -1194,6 +1472,21 @@ unsafe fn paint(hwnd: HWND) {
     let mut paint_struct = PAINTSTRUCT::default();
     let _hdc = BeginPaint(hwnd, &mut paint_struct);
 
+    if mode() == Mode::Full {
+        APP.with(|app| {
+            let mut app = app.borrow_mut();
+            let app = &mut *app;
+            let pressed: Vec<(usize, usize)> = app
+                .full_pointers
+                .iter()
+                .map(|pointer| pointer.key)
+                .collect();
+            app.renderer.draw_full(hwnd, &pressed, &app.sticky);
+        });
+        let _ = EndPaint(hwnd, &paint_struct);
+        return;
+    }
+
     let bar_height = bar_px(hwnd) as f32;
     APP.with(|app| {
         let mut app = app.borrow_mut();
@@ -1232,6 +1525,29 @@ mod tests {
         assert_eq!(window_size_px(96, 70), (252, 202));
         assert_eq!(bar_height_px(96, 100), 28);
         assert_eq!(bar_height_px(192, 150), 84);
+    }
+
+    #[test]
+    fn docked_bounds_fill_the_bottom_forty_percent() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(docked_bounds(work), (0, 624, 1920, 416));
+
+        // A second monitor to the left, below a top taskbar.
+        let work = RECT {
+            left: -1280,
+            top: 40,
+            right: 0,
+            bottom: 1024,
+        };
+        let (x, y, width, height) = docked_bounds(work);
+        assert_eq!((x, width), (-1280, 1280));
+        assert_eq!(y + height, 1024);
+        assert_eq!(height, 394);
     }
 
     #[test]

@@ -29,6 +29,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::flick::FlickDir;
+use crate::fullkb::{self, Latch, Modifier, Sticky};
 use crate::layout::{
     inset, key_rect, shift_into, union, CustomKey, Direction, Key, KeyColor, KeyEntry, Label,
     Layout, RectF, SystemKey, Variation,
@@ -73,6 +74,14 @@ const LABEL_DARK: D2D1_COLOR_F = rgb(0x20, 0x21, 0x24);
 const BAR: D2D1_COLOR_F = rgb(0x2A, 0x2B, 0x2E);
 /// Grip pill on the drag bar (#9AA0A6).
 const GRIP: D2D1_COLOR_F = rgb(0x9A, 0xA0, 0xA6);
+/// Modifier latched until tapped again (#1A73E8). A one-shot latch uses
+/// [`KEY_SELECTED`].
+const KEY_LOCKED: D2D1_COLOR_F = rgb(0x1A, 0x73, 0xE8);
+
+/// Segoe Fluent Icons "keyboard" glyph of the full-keyboard button.
+const KEYBOARD_GLYPH: &str = "\u{E765}";
+/// Icon size on the drag bar as a fraction of the bar height.
+const BAR_ICON_SCALE: f32 = 0.6;
 
 /// Grip width as a fraction of the bar height (36 DIP on a 28 DIP bar).
 const GRIP_WIDTH_RATIO: f32 = 36.0 / 28.0;
@@ -107,6 +116,7 @@ struct Brushes {
     dark: ID2D1SolidColorBrush,
     bar: ID2D1SolidColorBrush,
     grip: ID2D1SolidColorBrush,
+    locked: ID2D1SolidColorBrush,
 }
 
 /// Cached text formats, tied to the key height they were built for.
@@ -114,7 +124,10 @@ struct TextFormats {
     main: IDWriteTextFormat,
     direction: IDWriteTextFormat,
     icon: IDWriteTextFormat,
+    /// Icon format for the drag bar buttons.
+    bar_icon: IDWriteTextFormat,
     key_height: f32,
+    bar_height: f32,
 }
 
 /// The long-press variation popup to draw.
@@ -189,7 +202,13 @@ impl Renderer {
         let bar_height = bar_height.clamp(0.0, height as f32);
         let keys_height = height as f32 - bar_height;
         let (width, height) = (width as u32, height as u32);
-        if !self.ensure(hwnd, width, height, key_height(layout, keys_height)) {
+        if !self.ensure(
+            hwnd,
+            width,
+            height,
+            key_height(layout, keys_height),
+            bar_height,
+        ) {
             return;
         }
 
@@ -203,9 +222,108 @@ impl Renderer {
         }
     }
 
+    /// Paints the JIS full keyboard into `hwnd`. It fills the whole client
+    /// area (no drag bar). `pressed` holds the `(row, col)` of held keys and
+    /// `sticky` decides the modifier colours and the shifted labels.
+    pub(crate) fn draw_full(&mut self, hwnd: HWND, pressed: &[(usize, usize)], sticky: &Sticky) {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+            return;
+        }
+
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+
+        let row_height = height as f32 / fullkb::rows().len() as f32;
+        let (width, height) = (width as u32, height as u32);
+        if !self.ensure(hwnd, width, height, row_height, 0.0) {
+            return;
+        }
+
+        if self.paint_full(pressed, sticky, width as f32, height as f32) {
+            self.drop_target();
+        }
+    }
+
+    /// Draws one frame of the full keyboard. Returns `true` when the render
+    /// target must be recreated.
+    fn paint_full(
+        &self,
+        pressed: &[(usize, usize)],
+        sticky: &Sticky,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        let (Some(target), Some(brushes), Some(text), Some(dwrite)) = (
+            self.target.as_ref(),
+            self.brushes.as_ref(),
+            self.text.as_ref(),
+            self.dwrite.as_ref(),
+        ) else {
+            return false;
+        };
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&BACKGROUND));
+        }
+
+        let shift = sticky.shift_active();
+        for (row, keys) in fullkb::rows().iter().enumerate() {
+            for (col, key) in keys.iter().enumerate() {
+                let Some(cell) = fullkb::cell(row, col, width, height) else {
+                    continue;
+                };
+                let rect = inset(cell, GAP_RATIO);
+                if rect.w <= 0.0 || rect.h <= 0.0 {
+                    continue;
+                }
+
+                let latch = match key.kind {
+                    fullkb::FullKind::Modifier(m) => sticky.state(m),
+                    _ => Latch::Off,
+                };
+                let (fill, label) = if pressed.contains(&(row, col)) {
+                    (&brushes.pressed, &brushes.label)
+                } else {
+                    match latch {
+                        Latch::Once => (&brushes.selected, &brushes.dark),
+                        Latch::Locked => (&brushes.locked, &brushes.label),
+                        Latch::Off if key.is_special() => (&brushes.special, &brushes.label),
+                        Latch::Off => (&brushes.normal, &brushes.label),
+                    }
+                };
+                fill_rounded(target, fill, rect);
+                draw_text(
+                    dwrite,
+                    target,
+                    label,
+                    &text.main,
+                    key.display_label(shift && !is_shift_key(key)),
+                    rect,
+                );
+            }
+        }
+
+        match unsafe { target.EndDraw(None, None) } {
+            Ok(()) => false,
+            Err(error) => error.code() == D2DERR_RECREATE_TARGET,
+        }
+    }
+
     /// Creates the factories, render target, brushes and text formats as
     /// needed. Returns `false` when the renderer cannot paint this frame.
-    fn ensure(&mut self, hwnd: HWND, width: u32, height: u32, key_height: f32) -> bool {
+    fn ensure(
+        &mut self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        key_height: f32,
+        bar_height: f32,
+    ) -> bool {
         if self.factory.is_none() {
             // A single-threaded Direct2D factory needs COM on this thread.
             let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -257,7 +375,7 @@ impl Renderer {
         let Some(dwrite) = self.dwrite.as_ref() else {
             return false;
         };
-        ensure_text_formats(dwrite, &mut self.text, key_height)
+        ensure_text_formats(dwrite, &mut self.text, key_height, bar_height)
     }
 
     /// Draws one frame. Returns `true` when the render target must be
@@ -284,7 +402,7 @@ impl Renderer {
             target.Clear(Some(&BACKGROUND));
         }
 
-        draw_bar(target, brushes, frame);
+        draw_bar(target, brushes, text, dwrite, frame);
 
         for (index, entry) in layout.interface.keys.iter().enumerate() {
             let Some(rect) = key_cell(layout, index, frame) else {
@@ -347,8 +465,34 @@ fn fill_rounded(target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, re
     }
 }
 
-/// Draws the drag bar with its centred grip.
-fn draw_bar(target: &ID2D1HwndRenderTarget, brushes: &Brushes, frame: Frame) {
+/// Whether `key` is one of the Shift keys (their label never changes).
+fn is_shift_key(key: &fullkb::FullKey) -> bool {
+    key.kind == fullkb::FullKind::Modifier(Modifier::Shift)
+}
+
+/// Square at the left end of the drag bar that holds the full-keyboard
+/// button, for a bar `bar_height` pixels tall.
+pub(crate) fn keyboard_button_rect(bar_height: f32) -> RectF {
+    RectF {
+        x: 0.0,
+        y: 0.0,
+        w: bar_height * KEYBOARD_BUTTON_WIDTH_RATIO,
+        h: bar_height,
+    }
+}
+
+/// Width of the full-keyboard button as a multiple of the bar height.
+const KEYBOARD_BUTTON_WIDTH_RATIO: f32 = 1.5;
+
+/// Draws the drag bar with its centred grip and the full-keyboard button at
+/// its left end.
+fn draw_bar(
+    target: &ID2D1HwndRenderTarget,
+    brushes: &Brushes,
+    text: &TextFormats,
+    dwrite: &IDWriteFactory,
+    frame: Frame,
+) {
     if frame.bar_height <= 0.0 {
         return;
     }
@@ -378,6 +522,15 @@ fn draw_bar(target: &ID2D1HwndRenderTarget, brushes: &Brushes, frame: Frame) {
     unsafe {
         target.FillRoundedRectangle(&grip, &brushes.grip);
     }
+
+    draw_text(
+        dwrite,
+        target,
+        &brushes.grip,
+        &text.bar_icon,
+        KEYBOARD_GLYPH,
+        keyboard_button_rect(frame.bar_height),
+    );
 }
 
 /// Draws the flick guide for the pressed key `index`: the key itself is
@@ -575,23 +728,27 @@ fn create_brushes(target: &ID2D1HwndRenderTarget) -> Result<Brushes> {
             dark: target.CreateSolidColorBrush(&LABEL_DARK, None)?,
             bar: target.CreateSolidColorBrush(&BAR, None)?,
             grip: target.CreateSolidColorBrush(&GRIP, None)?,
+            locked: target.CreateSolidColorBrush(&KEY_LOCKED, None)?,
         })
     }
 }
 
-/// Rebuilds the text formats when the key height changed.
+/// Rebuilds the text formats when the key or bar height changed.
 fn ensure_text_formats(
     factory: &IDWriteFactory,
     slot: &mut Option<TextFormats>,
     key_height: f32,
+    bar_height: f32,
 ) -> bool {
     if let Some(formats) = slot.as_ref() {
-        if (formats.key_height - key_height).abs() < SIZE_EPSILON {
+        if (formats.key_height - key_height).abs() < SIZE_EPSILON
+            && (formats.bar_height - bar_height).abs() < SIZE_EPSILON
+        {
             return true;
         }
     }
 
-    match create_text_formats(factory, key_height) {
+    match create_text_formats(factory, key_height, bar_height) {
         Ok(formats) => {
             *slot = Some(formats);
             true
@@ -600,10 +757,16 @@ fn ensure_text_formats(
     }
 }
 
-/// Builds the label, direction and icon formats for a key height.
-fn create_text_formats(factory: &IDWriteFactory, key_height: f32) -> Result<TextFormats> {
+/// Builds the label, direction and icon formats for a key height and the
+/// bar icon format for a bar height.
+fn create_text_formats(
+    factory: &IDWriteFactory,
+    key_height: f32,
+    bar_height: f32,
+) -> Result<TextFormats> {
     let main_size = (key_height * MAIN_SCALE).max(1.0);
     let direction_size = (key_height * DIRECTION_SCALE).max(1.0);
+    let bar_icon_size = (bar_height * BAR_ICON_SCALE).max(1.0);
 
     Ok(TextFormats {
         main: create_text_format(factory, TEXT_FONT, main_size, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -614,7 +777,14 @@ fn create_text_formats(factory: &IDWriteFactory, key_height: f32) -> Result<Text
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         )?,
         icon: create_text_format(factory, ICON_FONT, main_size, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+        bar_icon: create_text_format(
+            factory,
+            ICON_FONT,
+            bar_icon_size,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        )?,
         key_height,
+        bar_height,
     })
 }
 

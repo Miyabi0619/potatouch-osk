@@ -1,7 +1,8 @@
-//! Japanese JIS 106/109 full keyboard data and its sticky-modifier state
-//! machine. PURE module: no Win32 calls, virtual-key codes are plain `u16`
-//! constants. Not wired up yet.
-#![allow(dead_code)]
+//! Japanese JIS 106/109 full keyboard data, its geometry and its
+//! sticky-modifier state machine. PURE module: no Win32 calls, virtual-key
+//! codes are plain `u16` constants.
+
+use crate::layout::{contains, RectF};
 
 /// `VK_BACK` (Backspace).
 pub const VK_BACK: u16 = 0x08;
@@ -56,8 +57,6 @@ pub enum FullKind {
     Modifier(Modifier),
     /// Switches the keyboard to the flick layout.
     SwitchToFlick,
-    /// Hides the keyboard.
-    Hide,
 }
 
 /// One key of the full keyboard.
@@ -71,6 +70,36 @@ pub struct FullKey {
     pub kind: FullKind,
     /// Width in quarter-key units (4 = one normal key).
     pub width: u8,
+}
+
+impl FullKey {
+    /// Text to draw on the key cap: the shift label while Shift is active.
+    pub fn display_label(&self, shift: bool) -> &'static str {
+        match self.shift_label {
+            Some(label) if shift => label,
+            _ => self.label,
+        }
+    }
+
+    /// Whether holding the key repeats it (BackSpace and the arrows).
+    pub fn repeats(&self) -> bool {
+        matches!(
+            self.kind,
+            FullKind::Key { vk, .. } if matches!(vk, VK_BACK | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN)
+        )
+    }
+
+    /// Whether the key is drawn in the darker "special" colour: everything
+    /// except the character keys and Space.
+    pub fn is_special(&self) -> bool {
+        match self.kind {
+            FullKind::Modifier(_) | FullKind::SwitchToFlick => true,
+            FullKind::Key { vk, .. } => !matches!(
+                vk,
+                VK_SPACE | 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDE | 0xE2
+            ),
+        }
+    }
 }
 
 /// Builds a plain, non-extended key without a shift label.
@@ -236,6 +265,41 @@ static ROWS: [&[FullKey]; 6] = [&ROW0, &ROW1, &ROW2, &ROW3, &ROW4, &ROW5];
 /// The keyboard rows. Every row is exactly 60 quarter-key units wide.
 pub fn rows() -> &'static [&'static [FullKey]] {
     &ROWS
+}
+
+/// Width of every row in quarter-key units.
+pub const ROW_UNITS: u32 = 60;
+
+/// The key at `row`, `col`.
+pub fn key_at(row: usize, col: usize) -> Option<&'static FullKey> {
+    rows().get(row)?.get(col)
+}
+
+/// Full cell of the key at `row`, `col` in a key area of `width` x `height`
+/// pixels (no drawing gap). Rows share the height evenly; inside a row the
+/// keys share the width by their quarter-unit widths.
+pub fn cell(row: usize, col: usize, width: f32, height: f32) -> Option<RectF> {
+    let keys = rows().get(row)?;
+    let key = keys.get(col)?;
+    let unit = width / ROW_UNITS as f32;
+    let row_height = height / rows().len() as f32;
+    let before: u32 = keys[..col].iter().map(|k| u32::from(k.width)).sum();
+    Some(RectF {
+        x: before as f32 * unit,
+        y: row as f32 * row_height,
+        w: f32::from(key.width) * unit,
+        h: row_height,
+    })
+}
+
+/// The `(row, col)` of the key whose cell contains `(x, y)`.
+pub fn hit_test(x: f32, y: f32, width: f32, height: f32) -> Option<(usize, usize)> {
+    rows().iter().enumerate().find_map(|(row, keys)| {
+        (0..keys.len()).find_map(|col| {
+            let rect = cell(row, col, width, height)?;
+            contains(rect, x, y).then_some((row, col))
+        })
+    })
 }
 
 /// Sticky latch of one modifier.
@@ -468,6 +532,89 @@ mod tests {
             assert_eq!(sticky.state(m), Latch::Off);
         }
         assert!(sticky.press_key(0x41, false).modifiers.is_empty());
+    }
+
+    #[test]
+    fn cells_tile_the_key_area() {
+        let (width, height) = (1200.0, 600.0);
+        for (row, keys) in rows().iter().enumerate() {
+            let mut x = 0.0;
+            for col in 0..keys.len() {
+                let rect = cell(row, col, width, height).unwrap();
+                assert!((rect.x - x).abs() < 1e-3, "row {row} col {col}");
+                assert!((rect.y - row as f32 * 100.0).abs() < 1e-3);
+                assert!((rect.h - 100.0).abs() < 1e-3);
+                x = rect.x + rect.w;
+            }
+            assert!((x - width).abs() < 1e-2, "row {row} ends at {x}");
+        }
+        assert!(cell(6, 0, width, height).is_none());
+        assert!(cell(0, 14, width, height).is_none());
+    }
+
+    #[test]
+    fn hit_test_finds_keys() {
+        let (width, height) = (1200.0, 600.0);
+        // Unit = 20 px, rows are 100 px tall. Esc spans 8 units = 160 px.
+        assert_eq!(hit_test(10.0, 10.0, width, height), Some((0, 0)));
+        assert_eq!(hit_test(170.0, 10.0, width, height), Some((0, 1)));
+        // Row 4 starts with an 8-unit Shift, then Z.
+        let z = hit_test(170.0, 450.0, width, height).unwrap();
+        assert_eq!(key_at(z.0, z.1).unwrap().label, "Z");
+        assert_eq!(hit_test(1199.0, 599.0, width, height), Some((5, 11)));
+        assert_eq!(hit_test(-1.0, 10.0, width, height), None);
+        assert_eq!(hit_test(10.0, 600.0, width, height), None);
+    }
+
+    #[test]
+    fn only_backspace_and_arrows_repeat() {
+        let repeating: Vec<&str> = rows()
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|k| k.repeats())
+            .map(|k| k.label)
+            .collect();
+        assert_eq!(repeating, vec!["BS", "←", "↑", "↓", "→"]);
+    }
+
+    #[test]
+    fn character_keys_are_not_special() {
+        for label in ["A", "1", "-", "@", ";", "\\", "Space"] {
+            let key = rows()
+                .iter()
+                .flat_map(|row| row.iter())
+                .find(|k| k.label == label)
+                .unwrap();
+            assert!(!key.is_special(), "{label}");
+        }
+        for label in [
+            "Esc",
+            "F1",
+            "BS",
+            "Tab",
+            "Enter",
+            "Shift",
+            "Ctrl",
+            "変換",
+            "←",
+            "フリック",
+        ] {
+            let key = rows()
+                .iter()
+                .flat_map(|row| row.iter())
+                .find(|k| k.label == label)
+                .unwrap();
+            assert!(key.is_special(), "{label}");
+        }
+    }
+
+    #[test]
+    fn shift_label_shown_only_while_shifted() {
+        let one = key_at(1, 1).unwrap();
+        assert_eq!(one.display_label(false), "1");
+        assert_eq!(one.display_label(true), "!");
+        let q = key_at(2, 1).unwrap();
+        assert_eq!(q.display_label(true), "Q");
     }
 
     #[test]
