@@ -37,6 +37,8 @@ Name: "{autoprograms}\potatouch"; Filename: "{app}\potatouch.exe"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "potatouch"; ValueData: """{app}\potatouch.exe"""; Flags: uninsdeletevalue; Tasks: startup
+; The app's own setting can add the value later, so uninstall removes it either way.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "potatouch"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\potatouch.exe"; Description: "{cm:LaunchProgram,potatouch}"; Flags: nowait postinstall skipifsilent
