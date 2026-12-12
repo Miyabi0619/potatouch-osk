@@ -32,12 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::action::Output;
 use crate::compose::Composer;
 use crate::config::{Config, MODE_FLICK, MODE_FULL};
+use crate::emoji::{self, BarButton, Hit, Panel, Recents};
 use crate::flick::{self, FlickDir};
 use crate::fullkb::{self, FullKind, KeyChord, Sticky};
 use crate::ime;
 use crate::layout::{self, Key, Layout, Variation};
 use crate::longpress::{self, Fire, Hold, Kind, Release};
-use crate::render::{keyboard_button_rect, PopupView, Renderer};
+use crate::render::{keyboard_button_rect, PanelView, PopupView, Renderer};
 use crate::sender;
 use crate::startup;
 
@@ -66,6 +67,8 @@ const FULL_SCALE_PERCENT: i64 = 100;
 /// Id of the one timer that drives long presses. It exists only while a held
 /// key still has something scheduled.
 const LONGPRESS_TIMER_ID: usize = 1;
+/// `VK_BACK`, sent by the emoji panel's BackSpace button.
+const VK_BACK: u16 = 0x08;
 /// Tabs that only exist while shift is active; they are remembered as the
 /// plain lower-case tab so the next launch does not start in upper case.
 const TRANSIENT_TABS: [&str; 2] = ["gboard_en_upper", "gboard_en_caps"];
@@ -154,6 +157,20 @@ struct Drag {
     origin: POINT,
 }
 
+/// A pointer held on the emoji panel.
+#[derive(Clone, Copy)]
+struct PanelPointer {
+    id: u32,
+    /// Screen position where it went down.
+    down: POINT,
+    /// What it went down on.
+    target: Option<Hit>,
+    /// Scroll offset when it went down.
+    start_scroll: f32,
+    /// It moved far enough on the grid to scroll instead of tapping.
+    scrolling: bool,
+}
+
 /// Everything the window procedure needs, owned by the UI thread.
 struct App {
     layouts: Vec<Layout>,
@@ -174,6 +191,12 @@ struct App {
     config: Config,
     /// `config` changed since it was last written to disk.
     config_dirty: bool,
+    /// Emoji panel state, created (with its recents) the first time it opens.
+    panel: Option<Panel>,
+    /// The emoji panel replaces the flick keys.
+    panel_open: bool,
+    /// The pointer held on the emoji panel.
+    panel_pointer: Option<PanelPointer>,
 }
 
 impl App {
@@ -208,6 +231,9 @@ impl App {
             sticky: Sticky::default(),
             config,
             config_dirty: false,
+            panel: None,
+            panel_open: false,
+            panel_pointer: None,
         }
     }
 }
@@ -274,6 +300,9 @@ pub(crate) fn toggle() {
                 app.full_pointers.clear();
                 app.sticky.reset();
                 app.drag = None;
+                // The keyboard comes back with its keys, not the emoji panel.
+                app.panel_open = false;
+                app.panel_pointer = None;
             });
             rearm_timer(hwnd);
             flush_config();
@@ -354,6 +383,8 @@ pub(crate) fn set_mode(mode: Mode) {
         app.pointers.clear();
         app.full_pointers.clear();
         app.drag = None;
+        app.panel_open = false;
+        app.panel_pointer = None;
         true
     });
     if !changed {
@@ -433,6 +464,26 @@ pub(crate) fn flush_config() {
     if let Some(config) = snapshot {
         if config.save().is_err() {
             APP.with(|app| app.borrow_mut().config_dirty = true);
+        }
+    }
+    flush_recents();
+}
+
+/// Writes the emoji panel's recents when they changed. Best effort, like
+/// [`flush_config`].
+fn flush_recents() {
+    let snapshot = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let panel = app.panel.as_mut()?;
+        core::mem::take(&mut panel.recents_dirty).then(|| panel.recents.clone())
+    });
+    if let Some(recents) = snapshot {
+        if recents.save().is_err() {
+            APP.with(|app| {
+                if let Some(panel) = app.borrow_mut().panel.as_mut() {
+                    panel.recents_dirty = true;
+                }
+            });
         }
     }
 }
@@ -824,6 +875,7 @@ unsafe extern "system" fn wnd_proc(
             let id = pointer_id(wparam);
             let _ = remove_pointer(id);
             let _ = remove_full_pointer(id);
+            let _ = remove_panel_pointer(id);
             if end_drag(id) {
                 remember_position(hwnd);
             }
@@ -905,7 +957,10 @@ unsafe fn capture_if_mouse(hwnd: HWND, id: u32) {
 unsafe fn release_capture_if_idle(hwnd: HWND) {
     let idle = APP.with(|app| {
         let app = app.borrow();
-        app.pointers.is_empty() && app.full_pointers.is_empty() && app.drag.is_none()
+        app.pointers.is_empty()
+            && app.full_pointers.is_empty()
+            && app.drag.is_none()
+            && app.panel_pointer.is_none()
     });
     if idle && GetCapture() == hwnd {
         let _ = ReleaseCapture();
@@ -940,6 +995,10 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         } else {
             start_drag(hwnd, id, screen);
         }
+        return;
+    }
+    if APP.with(|app| app.borrow().panel_open) {
+        panel_pointer_down(hwnd, id, screen, point, bar, width, keys_height);
         return;
     }
 
@@ -1109,6 +1168,9 @@ unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         move_window(hwnd, x, y);
         return;
     }
+    if panel_pointer_update(hwnd, id, screen) {
+        return;
+    }
 
     let dpi = dpi_of(hwnd);
     let threshold = flick_threshold_px(dpi);
@@ -1161,6 +1223,198 @@ unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     }
 }
 
+/// Opens the emoji panel in place of the flick keys. Its state (page,
+/// categories, recents) is created the first time and kept afterwards.
+fn open_panel() {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if app.panel.is_none() {
+            app.panel = Some(Panel::new(Recents::load()));
+        }
+        app.panel_open = true;
+        app.composer.reset();
+        app.pointers.clear();
+    });
+    let hwnd = keyboard_hwnd();
+    if !hwnd.is_invalid() {
+        rearm_timer(hwnd);
+        invalidate(hwnd);
+    }
+}
+
+/// Geometry of the emoji panel on the key area of `hwnd`.
+unsafe fn panel_geometry(hwnd: HWND, page: emoji::Page) -> Option<emoji::Geometry> {
+    let mut client = RECT::default();
+    GetClientRect(hwnd, &mut client).ok()?;
+    let width = (client.right - client.left) as f32;
+    let keys_height = (client.bottom - client.top - bar_px(hwnd)) as f32;
+    Some(emoji::Geometry::new(page, width, keys_height))
+}
+
+/// Starts a press on the emoji panel. `point` is in client pixels.
+unsafe fn panel_pointer_down(
+    hwnd: HWND,
+    id: u32,
+    screen: POINT,
+    point: POINT,
+    bar: i32,
+    width: f32,
+    keys_height: f32,
+) {
+    let started = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        // One finger at a time: a second one would fight over the scroll.
+        if app.panel_pointer.is_some() {
+            return false;
+        }
+        let Some(panel) = app.panel.as_ref() else {
+            return false;
+        };
+        let geometry = emoji::Geometry::new(panel.page, width, keys_height);
+        let target = geometry.hit(
+            point.x as f32,
+            (point.y - bar) as f32,
+            panel.count(),
+            panel.page.categories().len(),
+            panel.scroll,
+        );
+        app.panel_pointer = Some(PanelPointer {
+            id,
+            down: screen,
+            target,
+            start_scroll: panel.scroll,
+            scrolling: false,
+        });
+        true
+    });
+    if started {
+        capture_if_mouse(hwnd, id);
+        invalidate(hwnd);
+    }
+}
+
+/// Scrolls the grid while a pointer that went down on it moves. Returns
+/// `true` when `id` is the emoji panel's pointer.
+unsafe fn panel_pointer_update(hwnd: HWND, id: u32, screen: POINT) -> bool {
+    let Some((pointer, page)) = APP.with(|app| {
+        let app = app.borrow();
+        let pointer = app.panel_pointer.filter(|pointer| pointer.id == id)?;
+        Some((pointer, app.panel.as_ref()?.page))
+    }) else {
+        return false;
+    };
+    if !matches!(pointer.target, Some(Hit::Cell(_))) {
+        return true;
+    }
+    let Some(geometry) = panel_geometry(hwnd, page) else {
+        return true;
+    };
+
+    let dy = (screen.y - pointer.down.y) as f32;
+    let threshold = flick_threshold_px(dpi_of(hwnd));
+    let moved = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let (Some(held), Some(panel)) = (app.panel_pointer.as_mut(), app.panel.as_mut()) else {
+            return false;
+        };
+        if !held.scrolling && dy.abs() < threshold {
+            return false;
+        }
+        held.scrolling = true;
+        panel.set_scroll(held.start_scroll - dy, &geometry);
+        true
+    });
+    if moved {
+        invalidate(hwnd);
+    }
+    true
+}
+
+/// Removes the emoji panel's pointer when it is `id`.
+fn remove_panel_pointer(id: u32) -> Option<PanelPointer> {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let pointer = app.panel_pointer.filter(|pointer| pointer.id == id)?;
+        app.panel_pointer = None;
+        Some(pointer)
+    })
+}
+
+/// Ends a press on the emoji panel. A tap acts when it is released on what
+/// it went down on; a scroll does nothing more.
+unsafe fn panel_pointer_up(hwnd: HWND, pointer: PanelPointer, screen: POINT) {
+    let target = if pointer.scrolling {
+        None
+    } else {
+        pointer.target
+    };
+    let page = APP.with(|app| app.borrow().panel.as_ref().map(|panel| panel.page));
+    let mut client_point = screen;
+    let released_on = match (target, page) {
+        (Some(_), Some(page)) if ScreenToClient(hwnd, &mut client_point).as_bool() => {
+            panel_geometry(hwnd, page).and_then(|geometry| {
+                APP.with(|app| {
+                    let app = app.borrow();
+                    let panel = app.panel.as_ref()?;
+                    geometry.hit(
+                        client_point.x as f32,
+                        (client_point.y - bar_px(hwnd)) as f32,
+                        panel.count(),
+                        panel.page.categories().len(),
+                        panel.scroll,
+                    )
+                })
+            })
+        }
+        _ => None,
+    };
+
+    let outputs = match target.filter(|target| Some(*target) == released_on) {
+        Some(hit) => panel_action(hit),
+        None => Vec::new(),
+    };
+
+    // The borrow is released: emitting input must not run under it.
+    dispatch(outputs);
+    release_capture_if_idle(hwnd);
+    invalidate(hwnd);
+}
+
+/// Carries out a tap on the emoji panel and returns the input to send.
+fn panel_action(hit: Hit) -> Vec<Output> {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let Some(panel) = app.panel.as_mut() else {
+            return Vec::new();
+        };
+        match hit {
+            Hit::Cell(index) => panel
+                .pick(index)
+                .map(|text| vec![Output::Unicode(text)])
+                .unwrap_or_default(),
+            Hit::Category(category) => {
+                panel.select_category(category);
+                Vec::new()
+            }
+            Hit::Bar(BarButton::Back) => {
+                app.panel_open = false;
+                Vec::new()
+            }
+            Hit::Bar(BarButton::Page(page)) => {
+                panel.select_page(page);
+                Vec::new()
+            }
+            Hit::Bar(BarButton::BackSpace) => vec![Output::Vk {
+                vk: VK_BACK,
+                count: 1,
+            }],
+        }
+    })
+}
+
 /// Flick direction of a movement from `down` to `now`.
 fn flick_dir(down: POINT, now: POINT, threshold: f32) -> FlickDir {
     flick::direction((now.x - down.x) as f32, (now.y - down.y) as f32, threshold)
@@ -1186,6 +1440,10 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
 
     if let Some(pointer) = remove_full_pointer(id) {
         full_pointer_up(hwnd, pointer);
+        return;
+    }
+    if let Some(pointer) = remove_panel_pointer(id) {
+        panel_pointer_up(hwnd, pointer, screen_point(lparam));
         return;
     }
 
@@ -1242,6 +1500,7 @@ fn dispatch(outputs: Vec<Output>) {
                     sender::set_ime_open(open);
                 }
             }
+            Output::EmojiPicker => open_panel(),
             other => sender::emit(&other),
         }
     }
@@ -1498,6 +1757,28 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     let bar_height = bar_px(hwnd) as f32;
+    let painted_panel = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        if !app.panel_open {
+            return false;
+        }
+        let Some(panel) = app.panel.as_ref() else {
+            return false;
+        };
+        let pressed = app
+            .panel_pointer
+            .filter(|pointer| !pointer.scrolling)
+            .and_then(|pointer| pointer.target);
+        app.renderer
+            .draw_panel(hwnd, PanelView { panel, pressed }, bar_height);
+        true
+    });
+    if painted_panel {
+        let _ = EndPaint(hwnd, &paint_struct);
+        return;
+    }
+
     APP.with(|app| {
         let mut app = app.borrow_mut();
         let app = &mut *app;

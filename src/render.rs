@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
@@ -28,6 +29,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use crate::emoji::{self, BarButton, Hit, Panel};
 use crate::flick::FlickDir;
 use crate::fullkb::{self, Latch, Modifier, Sticky};
 use crate::layout::{
@@ -55,6 +57,23 @@ const MEASURE_WIDTH: f32 = 4096.0;
 const TEXT_FONT: PCWSTR = w!("Yu Gothic UI");
 /// Font carrying the Segoe Fluent Icons glyphs.
 const ICON_FONT: PCWSTR = w!("Segoe Fluent Icons");
+/// Colour emoji font of the emoji panel.
+const EMOJI_FONT: PCWSTR = w!("Segoe UI Emoji");
+/// Segoe Fluent Icons "backspace" glyph.
+const BACKSPACE_GLYPH: &str = "\u{E750}";
+/// Shown in an empty recents category.
+const NO_RECENTS: &str = "最近使ったものはまだありません";
+
+/// Emoji size as a fraction of a panel cell's height.
+const PANEL_EMOJI_SCALE: f32 = 0.62;
+/// Symbol and kaomoji size as a fraction of a panel cell's height.
+const PANEL_TEXT_SCALE: f32 = 0.42;
+/// Kaomoji size as a fraction of a panel cell's height.
+const PANEL_KAOMOJI_SCALE: f32 = 0.34;
+/// Category label size as a fraction of the strip height.
+const PANEL_STRIP_SCALE: f32 = 0.5;
+/// Bottom bar label size as a fraction of the bar height.
+const PANEL_BAR_SCALE: f32 = 0.38;
 
 /// Window background (#202124).
 const BACKGROUND: D2D1_COLOR_F = rgb(0x20, 0x21, 0x24);
@@ -132,6 +151,27 @@ struct TextFormats {
     bar_height: f32,
 }
 
+/// Text formats of the emoji panel, tied to the panel height.
+struct PanelFormats {
+    emoji: IDWriteTextFormat,
+    text: IDWriteTextFormat,
+    kaomoji: IDWriteTextFormat,
+    strip_emoji: IDWriteTextFormat,
+    strip_text: IDWriteTextFormat,
+    bar_text: IDWriteTextFormat,
+    bar_emoji: IDWriteTextFormat,
+    bar_icon: IDWriteTextFormat,
+    height: f32,
+}
+
+/// The emoji panel to draw.
+#[derive(Clone, Copy)]
+pub(crate) struct PanelView<'a> {
+    pub panel: &'a Panel,
+    /// What the finger is on (not while scrolling).
+    pub pressed: Option<Hit>,
+}
+
 /// The long-press variation popup to draw.
 #[derive(Clone, Copy)]
 pub(crate) struct PopupView {
@@ -149,6 +189,7 @@ pub(crate) struct Renderer {
     target: Option<ID2D1HwndRenderTarget>,
     brushes: Option<Brushes>,
     text: Option<TextFormats>,
+    panel_text: Option<PanelFormats>,
     size: (u32, u32),
 }
 
@@ -250,6 +291,208 @@ impl Renderer {
 
         if self.paint_full(pressed, sticky, width as f32, height as f32) {
             self.drop_target();
+        }
+    }
+
+    /// Paints the emoji panel below the drag bar of `hwnd`.
+    pub(crate) fn draw_panel(&mut self, hwnd: HWND, view: PanelView, bar_height: f32) {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+            return;
+        }
+
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+
+        let bar_height = bar_height.clamp(0.0, height as f32);
+        let keys_height = height as f32 - bar_height;
+        // Keep the keyboard's label formats so going back does not rebuild them.
+        let key_height = self
+            .text
+            .as_ref()
+            .map_or(keys_height / 4.0, |text| text.key_height);
+        let (width, height) = (width as u32, height as u32);
+        if !self.ensure(hwnd, width, height, key_height, bar_height) {
+            return;
+        }
+        if !self.ensure_panel_formats(keys_height) {
+            return;
+        }
+
+        let frame = Frame {
+            width: width as f32,
+            bar_height,
+            keys_height,
+        };
+        if self.paint_panel(view, frame) {
+            self.drop_target();
+        }
+    }
+
+    /// Builds the panel text formats for a panel `height` pixels tall.
+    fn ensure_panel_formats(&mut self, height: f32) -> bool {
+        if let Some(formats) = self.panel_text.as_ref() {
+            if (formats.height - height).abs() < SIZE_EPSILON {
+                return true;
+            }
+        }
+        let Some(dwrite) = self.dwrite.as_ref() else {
+            return false;
+        };
+        match create_panel_formats(dwrite, height) {
+            Ok(formats) => {
+                self.panel_text = Some(formats);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Draws one frame of the emoji panel. Returns `true` when the render
+    /// target must be recreated.
+    fn paint_panel(&self, view: PanelView, frame: Frame) -> bool {
+        let (Some(target), Some(brushes), Some(text), Some(panel_text), Some(dwrite)) = (
+            self.target.as_ref(),
+            self.brushes.as_ref(),
+            self.text.as_ref(),
+            self.panel_text.as_ref(),
+            self.dwrite.as_ref(),
+        ) else {
+            return false;
+        };
+        let panel = view.panel;
+        let page = panel.page;
+        let geometry = emoji::Geometry::new(page, frame.width, frame.keys_height);
+        // Panel coordinates start below the drag bar.
+        let place = |rect: RectF| RectF {
+            y: rect.y + frame.bar_height,
+            ..rect
+        };
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&BACKGROUND));
+        }
+        draw_bar(target, brushes, text, dwrite, frame);
+
+        // Category strip.
+        unsafe {
+            target.FillRectangle(&to_rect(place(geometry.strip)), &brushes.special);
+        }
+        let categories = page.categories();
+        for (index, label) in categories.iter().enumerate() {
+            let rect = inset(
+                place(geometry.category_rect(index, categories.len())),
+                GAP_RATIO,
+            );
+            let selected = index == panel.category();
+            let (fill, brush) = if view.pressed == Some(Hit::Category(index)) {
+                (Some(&brushes.pressed), &brushes.label)
+            } else if selected {
+                (Some(&brushes.selected), &brushes.dark)
+            } else {
+                (None, &brushes.label)
+            };
+            if let Some(fill) = fill {
+                fill_rounded(target, fill, rect);
+            }
+            let format = if page.is_emoji() {
+                &panel_text.strip_emoji
+            } else {
+                &panel_text.strip_text
+            };
+            draw_text_with(
+                dwrite,
+                target,
+                brush,
+                format,
+                label,
+                rect,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                !page.is_emoji(),
+            );
+        }
+
+        // Grid: only the rows in view are drawn, clipped to the grid.
+        let grid = place(geometry.grid);
+        unsafe {
+            target.PushAxisAlignedClip(&to_rect(grid), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        let count = panel.count();
+        let (format, fit) = match page {
+            emoji::Page::Emoji => (&panel_text.emoji, false),
+            emoji::Page::Kaomoji => (&panel_text.kaomoji, true),
+            emoji::Page::Symbol => (&panel_text.text, true),
+        };
+        for index in geometry.visible(count, panel.scroll) {
+            let Some(item) = panel.item(index) else {
+                continue;
+            };
+            let rect = inset(place(geometry.cell_rect(index, panel.scroll)), GAP_RATIO);
+            if view.pressed == Some(Hit::Cell(index)) {
+                fill_rounded(target, &brushes.pressed, rect);
+            } else if page == emoji::Page::Kaomoji {
+                fill_rounded(target, &brushes.normal, rect);
+            }
+            draw_text_with(
+                dwrite,
+                target,
+                &brushes.label,
+                format,
+                item,
+                rect,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                fit,
+            );
+        }
+        if count == 0 {
+            draw_text(
+                dwrite,
+                target,
+                &brushes.grip,
+                &panel_text.strip_text,
+                NO_RECENTS,
+                grid,
+            );
+        }
+        unsafe {
+            target.PopAxisAlignedClip();
+        }
+
+        // Bottom bar.
+        for button in BarButton::ALL {
+            let rect = inset(place(geometry.bar_rect(button)), GAP_RATIO);
+            let (fill, brush) = if view.pressed == Some(Hit::Bar(button)) {
+                (&brushes.pressed, &brushes.label)
+            } else if button == BarButton::Page(page) {
+                (&brushes.selected, &brushes.dark)
+            } else {
+                (&brushes.special, &brushes.label)
+            };
+            fill_rounded(target, fill, rect);
+            let (format, label) = match button {
+                BarButton::BackSpace => (&panel_text.bar_icon, BACKSPACE_GLYPH),
+                BarButton::Page(emoji::Page::Emoji) => (&panel_text.bar_emoji, button.label()),
+                _ => (&panel_text.bar_text, button.label()),
+            };
+            draw_text_with(
+                dwrite,
+                target,
+                brush,
+                format,
+                label,
+                rect,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                false,
+            );
+        }
+
+        match unsafe { target.EndDraw(None, None) } {
+            Ok(()) => false,
+            Err(error) => error.code() == D2DERR_RECREATE_TARGET,
         }
     }
 
@@ -805,6 +1048,28 @@ fn create_text_formats(
     })
 }
 
+/// Builds the emoji panel formats for a panel `height` pixels tall.
+fn create_panel_formats(factory: &IDWriteFactory, height: f32) -> Result<PanelFormats> {
+    let geometry = emoji::Geometry::new(emoji::Page::Emoji, 1.0, height);
+    let cell = geometry.cell_h;
+    let strip = geometry.strip.h;
+    let bar = geometry.bar.h;
+    let format = |family: PCWSTR, size: f32| {
+        create_text_format(factory, family, size.max(1.0), DWRITE_TEXT_ALIGNMENT_CENTER)
+    };
+    Ok(PanelFormats {
+        emoji: format(EMOJI_FONT, cell * PANEL_EMOJI_SCALE)?,
+        text: format(TEXT_FONT, cell * PANEL_TEXT_SCALE)?,
+        kaomoji: format(TEXT_FONT, cell * PANEL_KAOMOJI_SCALE)?,
+        strip_emoji: format(EMOJI_FONT, strip * PANEL_STRIP_SCALE)?,
+        strip_text: format(TEXT_FONT, strip * PANEL_STRIP_SCALE * 0.8)?,
+        bar_text: format(TEXT_FONT, bar * PANEL_BAR_SCALE)?,
+        bar_emoji: format(EMOJI_FONT, bar * PANEL_BAR_SCALE * 1.2)?,
+        bar_icon: format(ICON_FONT, bar * PANEL_BAR_SCALE * 1.1)?,
+        height,
+    })
+}
+
 /// Creates a centred, non-wrapping text format.
 fn create_text_format(
     factory: &IDWriteFactory,
@@ -948,6 +1213,31 @@ fn draw_text(
     string: &str,
     rect: RectF,
 ) {
+    draw_text_with(
+        dwrite,
+        target,
+        brush,
+        format,
+        string,
+        rect,
+        D2D1_DRAW_TEXT_OPTIONS_NONE,
+        true,
+    );
+}
+
+/// [`draw_text`] with Direct2D text `options` (colour fonts). Without `fit`
+/// the text is not measured or shrunk, which saves a text layout per call.
+#[allow(clippy::too_many_arguments)]
+fn draw_text_with(
+    dwrite: &IDWriteFactory,
+    target: &ID2D1HwndRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    format: &IDWriteTextFormat,
+    string: &str,
+    rect: RectF,
+    options: D2D1_DRAW_TEXT_OPTIONS,
+    fit: bool,
+) {
     // Key labels are short; a stack buffer avoids an allocation per key.
     let mut buffer = [0u16; 64];
     let mut len = 0;
@@ -963,7 +1253,11 @@ fn draw_text(
     }
     let text = &buffer[..len];
     let layout_rect = to_rect(rect);
-    let scale = fit_scale(dwrite, format, text, rect);
+    let scale = if fit {
+        fit_scale(dwrite, format, text, rect)
+    } else {
+        1.0
+    };
 
     if scale >= 1.0 {
         unsafe {
@@ -972,7 +1266,7 @@ fn draw_text(
                 format,
                 &layout_rect,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                options,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
@@ -1001,7 +1295,7 @@ fn draw_text(
             format,
             &layout_rect,
             brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            options,
             DWRITE_MEASURING_MODE_NATURAL,
         );
         target.SetTransform(&previous);

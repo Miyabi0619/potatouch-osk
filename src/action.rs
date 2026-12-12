@@ -29,7 +29,8 @@ pub enum Output {
     Vk { vk: u16, count: u32 },
     /// Switch the keyboard to the layout with this identifier.
     SwitchTab(String),
-    /// Open the Windows emoji picker (Win + `.`).
+    /// Open the emoji panel. The keyboard window shows its own panel;
+    /// `sender` alone would open the Windows emoji picker (Win + `.`).
     EmojiPicker,
 }
 
@@ -64,7 +65,7 @@ pub fn plan_action(action: &Action, language: &str) -> Vec<Output> {
             identifier,
         } => match crate::layout::resolve_tab(tab_type, identifier) {
             Some(id) => vec![Output::SwitchTab(id.to_string())],
-            // No bundled emoji tab yet: fall back to the system picker.
+            // The emoji tab is the native emoji panel, not a custard layout.
             None if tab_type == "system" && identifier == EMOJI_TAB => {
                 vec![Output::EmojiPicker]
             }
