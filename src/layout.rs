@@ -1,11 +1,11 @@
-// TODO(M1): remove once wired
-#![allow(dead_code)]
-
 //! azooKey custard JSON model plus pure geometry helpers.
 //!
 //! Note that custard's `row_count` is the number of *horizontal* units
 //! (the x axis) and `column_count` is the number of *vertical* units
 //! (the y axis). The names are inverted compared to the usual meaning.
+
+// Some deserialized fields mirror the custard JSON schema without being read.
+#![allow(dead_code)]
 
 use serde::Deserialize;
 
