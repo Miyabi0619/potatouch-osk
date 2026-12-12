@@ -111,10 +111,9 @@ pub fn plan_system(key: &SystemKey, _language: &str) -> Vec<Output> {
             vk: VK_SPACE,
             count: 1,
         }],
-        SystemKey::FlickKogaki | SystemKey::FlickKutoten | SystemKey::Unknown => {
-            // TODO(M2)
-            Vec::new()
-        }
+        // 小゛゜ and 、。？！ depend on the pending kana, so the composer
+        // (`compose.rs`) handles them before this is reached.
+        SystemKey::FlickKogaki | SystemKey::FlickKutoten | SystemKey::Unknown => Vec::new(),
     }
 }
 
