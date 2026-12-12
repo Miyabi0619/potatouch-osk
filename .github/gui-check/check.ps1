@@ -115,7 +115,7 @@ Click $one[0] $one[1]; Click $one[0] $one[1]
 Click $bs[0] $bs[1]
 Log "08 after 1 1 BS tap: [$([W]::Text($edit))] (expected one more char than before the 1 1)"
 # Hold left arrow, then type z: z should land at the start.
-$left = FullKey $full 44 5
+$left = FullKey $full 42 5
 Down $left[0] $left[1]; Start-Sleep -Milliseconds 1500; Up; Start-Sleep -Milliseconds 200
 $z = FullKey $full 9 4
 Click $z[0] $z[1]
