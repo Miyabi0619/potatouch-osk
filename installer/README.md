@@ -31,7 +31,7 @@ winget install JRSoftware.InnoSetup
 ビルドしたインストーラーは `dist\` に出力されます。
 
 ```text
-dist\potatouch-setup-0.1.0.exe
+dist\potatouch-setup-0.2.0.exe
 ```
 
 バージョンは `installer\potatouch.iss` 冒頭の `MyAppVersion` で管理しています。
@@ -54,7 +54,7 @@ git push origin v0.1.0
 ## サイレントインストール
 
 ```cmd
-potatouch-setup-0.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+potatouch-setup-0.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 自動起動を登録しない場合は `/MERGETASKS="!startup"` を付けます。アンインストールは `%LOCALAPPDATA%\Programs\potatouch\unins000.exe /VERYSILENT` です。
