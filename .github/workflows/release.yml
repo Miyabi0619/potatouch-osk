@@ -54,8 +54,8 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $installer = Get-ChildItem dist\*.exe | Select-Object -First 1
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
+          $existing = @(gh release list --limit 100 --json tagName --jq ".[].tagName")
+          if ($existing -contains $tag) {
             gh release upload $tag $installer.FullName --clobber
           } else {
             gh release create $tag $installer.FullName --title "potatouch $tag" --generate-notes
