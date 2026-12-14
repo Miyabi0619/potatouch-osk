@@ -1,0 +1,34 @@
+name: probe
+on:
+  push:
+    branches: [probe/text-conversion]
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build probe
+        run: cargo build --example conv_probe
+      - name: Probe before installing Japanese
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          (Get-CimInstance Win32_OperatingSystem).Caption
+          Get-WinUserLanguageList | Format-Table LanguageTag, InputMethodTips
+          .\target\debug\examples\conv_probe.exe
+      - name: Install Japanese
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $t = Get-Date
+          try { Install-Language ja-JP -ErrorAction Stop; "Install-Language ok" } catch { "Install-Language failed: $_" }
+          Get-WindowsCapability -Online -Name "Language.*ja-JP*" | Format-Table Name, State
+          "took $((Get-Date) - $t)"
+      - name: Probe after installing Japanese
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          Get-WinUserLanguageList | Format-Table LanguageTag, InputMethodTips
+          .\target\debug\examples\conv_probe.exe
