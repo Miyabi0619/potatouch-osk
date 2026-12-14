@@ -38,6 +38,17 @@ dist\potatouch-setup-0.1.0.exe
 
 GitHub Actions の CI でもインストーラーをビルドしており、各実行の成果物 `potatouch-setup` からダウンロードできます。
 
+## リリース
+
+`v` で始まるタグを push すると、GitHub Actions がインストーラーをビルドし、そのタグの GitHub リリースに添付します。CI の成果物は 90 日で消えますが、リリースの添付ファイルは残ります。
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+タグのバージョンは `installer\potatouch.iss` の `MyAppVersion` と `Cargo.toml` の `version` に合わせてください。合っていないとワークフローが止まります。同じタグのリリースがすでにある場合は、インストーラーを差し替えます。
+
 ## サイレントインストール
 
 ```cmd
