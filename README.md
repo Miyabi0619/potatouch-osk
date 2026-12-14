@@ -11,3 +11,7 @@ cargo build --release
 ```
 
 生成物は `target/release/potatouch.exe` です。
+
+## ライセンス
+
+MIT License です。詳しくは [LICENSE](LICENSE) を見てください。
