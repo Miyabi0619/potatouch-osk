@@ -50,6 +50,9 @@ pub struct Config {
     pub longpress_ms: u32,
     /// Show the flick guide while a flick key is held.
     pub show_flick_guide: bool,
+    /// Convert Japanese flick input in the keyboard's own candidate strip
+    /// instead of leaving it to MS-IME.
+    pub candidate_bar: bool,
     /// Window size relative to the 360x288 DIP base size (%).
     pub window_scale_percent: u32,
     /// Start with Windows (mirrors the `HKCU\...\Run` value).
@@ -76,6 +79,7 @@ impl Default for Config {
             flick_threshold_mm: DEFAULT_FLICK_THRESHOLD_MM,
             longpress_ms: LONGPRESS_START_MS,
             show_flick_guide: true,
+            candidate_bar: true,
             window_scale_percent: DEFAULT_SCALE_PERCENT,
             startup: true,
             mode: default_mode(),
@@ -179,6 +183,7 @@ mod tests {
         assert_eq!(config.flick_threshold_mm, 3.0);
         assert_eq!(config.longpress_ms, 400);
         assert!(config.show_flick_guide);
+        assert!(config.candidate_bar);
         assert_eq!(config.window_scale_percent, 100);
         assert!(config.startup);
         assert_eq!(config.mode, MODE_FLICK);
@@ -239,6 +244,7 @@ mod tests {
             flick_threshold_mm: 4.5,
             longpress_ms: 650,
             show_flick_guide: false,
+            candidate_bar: false,
             window_scale_percent: 130,
             startup: false,
             mode: MODE_FULL.to_string(),

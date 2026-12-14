@@ -54,6 +54,7 @@ const ID_LONGPRESS: i32 = 104;
 const ID_GUIDE: i32 = 105;
 const ID_SCALE: i32 = 106;
 const ID_STARTUP: i32 = 107;
+const ID_CANDIDATES: i32 = 108;
 
 /// `DM_GETDEFID` (`WM_USER`): asks the window for its default button.
 const DM_GETDEFID: u32 = 0x0400;
@@ -343,6 +344,12 @@ unsafe fn populate(hwnd: HWND, instance: HINSTANCE) -> Result<()> {
         ID_GUIDE,
         config.show_flick_guide,
     )?;
+    builder.checkbox(
+        "日本語フリックの変換候補をキーボードに表示",
+        next_row(&mut y),
+        ID_CANDIDATES,
+        config.candidate_bar,
+    )?;
     builder.field(
         "ウィンドウの大きさ (%)",
         &range_hint(SCALE_RANGE),
@@ -507,6 +514,7 @@ unsafe fn apply(hwnd: HWND) {
             current.longpress_ms,
         ),
         show_flick_guide: is_checked(hwnd, ID_GUIDE),
+        candidate_bar: is_checked(hwnd, ID_CANDIDATES),
         window_scale_percent: parse_int(
             &text_of(hwnd, ID_SCALE),
             SCALE_RANGE,
