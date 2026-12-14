@@ -32,13 +32,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::action::Output;
 use crate::compose::Composer;
 use crate::config::{Config, MODE_FLICK, MODE_FULL};
+use crate::conversion::{Session, StripLayout};
+use crate::converter::{Converter, WM_CANDIDATES};
 use crate::emoji::{self, BarButton, Hit, Panel, Recents};
 use crate::flick::{self, FlickDir};
 use crate::fullkb::{self, FullKind, KeyChord, Sticky};
 use crate::ime;
 use crate::layout::{self, Key, Layout, Variation};
 use crate::longpress::{self, Fire, Hold, Kind, Release};
-use crate::render::{keyboard_button_rect, PanelView, PopupView, Renderer};
+use crate::render::{
+    keyboard_button_rect, PanelView, PopupView, Renderer, StripView, STRIP_TEXT_SCALE,
+};
 use crate::sender;
 use crate::startup;
 
@@ -52,8 +56,10 @@ const DEFAULT_LAYOUT: &str = "gboard_ja_flick";
 /// Window width at 100% scale in device-independent pixels (1 DIP = 1 px at
 /// 96 DPI).
 const WINDOW_WIDTH_DIP: i32 = 360;
-/// Height of the drag bar at the top of the window, in DIPs.
-const BAR_HEIGHT_DIP: i32 = 28;
+/// Height of the drag bar at the top of the window, in DIPs. While a
+/// Japanese reading is open the bar shows the conversion candidates, so it
+/// is tall enough to tap.
+const BAR_HEIGHT_DIP: i32 = 36;
 /// Height of the key area below the drag bar, in DIPs.
 const KEYS_HEIGHT_DIP: i32 = 260;
 /// Gap between the window and the work area edge at startup, in DIPs.
@@ -157,6 +163,18 @@ struct Drag {
     origin: POINT,
 }
 
+/// A pointer held on the candidate strip.
+#[derive(Clone, Copy)]
+struct StripPointer {
+    id: u32,
+    /// Screen x where it went down.
+    down_x: i32,
+    /// Strip scroll offset when it went down.
+    start_scroll: f32,
+    /// It moved far enough to scroll instead of tapping.
+    scrolling: bool,
+}
+
 /// A pointer held on the emoji panel.
 #[derive(Clone, Copy)]
 struct PanelPointer {
@@ -197,6 +215,14 @@ struct App {
     panel_open: bool,
     /// The pointer held on the emoji panel.
     panel_pointer: Option<PanelPointer>,
+    /// The Japanese reading being typed and its candidates.
+    session: Session,
+    /// Fetches candidates from Windows; started when first needed.
+    converter: Option<Converter>,
+    /// Horizontal scroll of the candidate strip, in pixels.
+    strip_scroll: f32,
+    /// The pointer held on the candidate strip.
+    strip_pointer: Option<StripPointer>,
 }
 
 impl App {
@@ -234,7 +260,19 @@ impl App {
             panel: None,
             panel_open: false,
             panel_pointer: None,
+            session: Session::new(),
+            converter: None,
+            strip_scroll: 0.0,
+            strip_pointer: None,
         }
+    }
+
+    /// Whether the keyboard converts Japanese itself: the setting is on, the
+    /// flick keyboard is shown and its layout is Japanese.
+    fn own_conversion(&self) -> bool {
+        self.mode == Mode::Flick
+            && self.config.candidate_bar
+            && self.layouts[self.current].language.starts_with("ja")
     }
 }
 
@@ -278,6 +316,10 @@ pub(crate) unsafe fn create(instance: HINSTANCE) -> Result<HWND> {
     // The window may have opened on a monitor whose DPI differs from the
     // system DPI used above.
     apply_size(hwnd);
+    if config.candidate_bar {
+        // The first conversion loads the dictionary; do it before typing.
+        ensure_converter(hwnd);
+    }
     Ok(hwnd)
 }
 
@@ -290,6 +332,8 @@ pub(crate) fn toggle() {
 
     unsafe {
         if IsWindowVisible(hwnd).as_bool() {
+            // Like an IME losing focus, hiding sends the open reading as is.
+            commit_reading(true);
             let _ = ShowWindow(hwnd, SW_HIDE);
             // Hiding abandons any half-finished multi-tap, held keys and
             // modifier latches.
@@ -326,14 +370,16 @@ pub(crate) fn show() {
 }
 
 /// Brings the IME in line with the flick layout that is shown. The full
-/// keyboard leaves the IME alone, like a hardware keyboard.
+/// keyboard leaves the IME alone, like a hardware keyboard, except that it
+/// reopens the IME the candidate strip had closed for Japanese.
 fn sync_ime_with_layout() {
     let open = APP.with(|app| {
         let app = app.borrow();
+        let language = &app.layouts[app.current].language;
         if app.mode != Mode::Flick {
-            return None;
+            return (app.config.candidate_bar && language.starts_with("ja")).then_some(true);
         }
-        ime::open_for_language(&app.layouts[app.current].language)
+        ime::open_for_language(language, app.config.candidate_bar)
     });
     if let Some(open) = open {
         sender::set_ime_open(open);
@@ -393,6 +439,7 @@ pub(crate) fn set_mode(mode: Mode) {
 
     // The borrow is released: saving writes the file, and moving or
     // invalidating the window re-enters the window procedure.
+    commit_reading(false);
     remember_mode(mode);
     let hwnd = keyboard_hwnd();
     if hwnd.is_invalid() {
@@ -445,12 +492,82 @@ pub(crate) fn apply_config(mut new: Config) {
     });
 
     // The borrow is released: resizing re-enters the window procedure.
+    commit_reading(false);
     let hwnd = keyboard_hwnd();
     if !hwnd.is_invalid() {
         unsafe { apply_size(hwnd) };
+        if config().candidate_bar {
+            ensure_converter(hwnd);
+        }
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            sync_ime_with_layout();
+        }
         invalidate(hwnd);
     }
     flush_config();
+}
+
+/// Starts the candidate worker for `hwnd` unless it runs already.
+fn ensure_converter(hwnd: HWND) {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if app.converter.is_none() {
+            app.converter = Some(Converter::start(hwnd));
+        }
+    });
+}
+
+/// Sends the open reading as typed. Without `force` it only does so when the
+/// keyboard no longer converts by itself (mode, layout or setting changed).
+fn commit_reading(force: bool) {
+    let output = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        if !force && app.own_conversion() {
+            return None;
+        }
+        app.strip_pointer = None;
+        app.strip_scroll = 0.0;
+        app.session.commit()
+    });
+    if let Some(output) = output {
+        sender::emit(&output);
+        let hwnd = keyboard_hwnd();
+        if !hwnd.is_invalid() {
+            invalidate(hwnd);
+        }
+    }
+}
+
+/// Takes the candidates the worker announced and shows them.
+fn take_candidates(hwnd: HWND) {
+    let changed = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let Some((reading, candidates)) = app.converter.as_ref().and_then(Converter::take) else {
+            return false;
+        };
+        let changed = app.session.set_candidates(&reading, candidates);
+        if changed {
+            app.strip_scroll = 0.0;
+        }
+        changed
+    });
+    if changed {
+        invalidate(hwnd);
+    }
+}
+
+/// Client width and bar height of `hwnd` in pixels.
+unsafe fn strip_frame(hwnd: HWND) -> Option<(f32, f32)> {
+    let mut client = RECT::default();
+    GetClientRect(hwnd, &mut client).ok()?;
+    Some(((client.right - client.left) as f32, bar_px(hwnd) as f32))
+}
+
+/// Layout of the strip cells for a bar `bar` pixels tall and `width` wide.
+fn strip_layout(app: &App, width: f32, bar: f32) -> StripLayout {
+    StripLayout::new(&app.session.cells(), bar * STRIP_TEXT_SCALE, width)
 }
 
 /// Writes the settings file when something changed since the last write.
@@ -876,11 +993,16 @@ unsafe extern "system" fn wnd_proc(
             let _ = remove_pointer(id);
             let _ = remove_full_pointer(id);
             let _ = remove_panel_pointer(id);
+            let _ = remove_strip_pointer(id);
             if end_drag(id) {
                 remember_position(hwnd);
             }
             rearm_timer(hwnd);
             invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_CANDIDATES => {
+            take_candidates(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == LONGPRESS_TIMER_ID => {
@@ -961,6 +1083,7 @@ unsafe fn release_capture_if_idle(hwnd: HWND) {
             && app.full_pointers.is_empty()
             && app.drag.is_none()
             && app.panel_pointer.is_none()
+            && app.strip_pointer.is_none()
     });
     if idle && GetCapture() == hwnd {
         let _ = ReleaseCapture();
@@ -989,6 +1112,25 @@ unsafe fn pointer_down(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         return;
     }
     if point.y < bar {
+        // While a reading is open the bar is the candidate strip.
+        let strip = APP.with(|app| {
+            let mut app = app.borrow_mut();
+            if !app.session.is_composing() || app.strip_pointer.is_some() {
+                return app.session.is_composing();
+            }
+            let start_scroll = app.strip_scroll;
+            app.strip_pointer = Some(StripPointer {
+                id,
+                down_x: screen.x,
+                start_scroll,
+                scrolling: false,
+            });
+            true
+        });
+        if strip {
+            capture_if_mouse(hwnd, id);
+            return;
+        }
         let button = keyboard_button_rect(bar as f32);
         if (point.x as f32) < button.x + button.w {
             set_mode(Mode::Full);
@@ -1171,6 +1313,9 @@ unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     if panel_pointer_update(hwnd, id, screen) {
         return;
     }
+    if strip_pointer_update(hwnd, id, screen) {
+        return;
+    }
 
     let dpi = dpi_of(hwnd);
     let threshold = flick_threshold_px(dpi);
@@ -1223,9 +1368,82 @@ unsafe fn pointer_update(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     }
 }
 
+/// Scrolls the candidate strip under pointer `id`. Returns whether the
+/// pointer is a strip pointer.
+unsafe fn strip_pointer_update(hwnd: HWND, id: u32, screen: POINT) -> bool {
+    let frame = strip_frame(hwnd);
+    let threshold = flick_threshold_px(dpi_of(hwnd));
+    let (held, changed) = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        let Some(mut pointer) = app.strip_pointer.filter(|pointer| pointer.id == id) else {
+            return (false, false);
+        };
+        let dx = (screen.x - pointer.down_x) as f32;
+        if !pointer.scrolling && dx.abs() >= threshold {
+            pointer.scrolling = true;
+        }
+        app.strip_pointer = Some(pointer);
+        if !pointer.scrolling {
+            return (true, false);
+        }
+        let Some((width, bar)) = frame else {
+            return (true, false);
+        };
+        let max = strip_layout(app, width, bar).max_scroll();
+        let scroll = (pointer.start_scroll - dx).clamp(0.0, max);
+        let changed = (scroll - app.strip_scroll).abs() >= 0.5;
+        app.strip_scroll = scroll;
+        (true, changed)
+    });
+    if changed {
+        invalidate(hwnd);
+    }
+    held
+}
+
+/// Removes the strip pointer `id`, if it is one.
+fn remove_strip_pointer(id: u32) -> Option<StripPointer> {
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let pointer = app.strip_pointer.filter(|pointer| pointer.id == id)?;
+        app.strip_pointer = None;
+        Some(pointer)
+    })
+}
+
+/// Ends a press on the candidate strip: a tap commits the cell under it.
+unsafe fn strip_pointer_up(hwnd: HWND, pointer: StripPointer, screen: POINT) {
+    let mut point = screen;
+    let frame = strip_frame(hwnd);
+    let output = if pointer.scrolling || !ScreenToClient(hwnd, &mut point).as_bool() {
+        None
+    } else {
+        APP.with(|app| {
+            let mut app = app.borrow_mut();
+            let app = &mut *app;
+            let (width, bar) = frame?;
+            if point.y < 0 || point.y as f32 >= bar {
+                return None;
+            }
+            let index = strip_layout(app, width, bar).hit(point.x as f32, app.strip_scroll)?;
+            let output = app.session.commit_cell(index)?;
+            app.strip_scroll = 0.0;
+            Some(output)
+        })
+    };
+    // The borrow is released: emitting input must not run under it.
+    if let Some(output) = output {
+        sender::emit(&output);
+    }
+    release_capture_if_idle(hwnd);
+    invalidate(hwnd);
+}
+
 /// Opens the emoji panel in place of the flick keys. Its state (page,
 /// categories, recents) is created the first time and kept afterwards.
 fn open_panel() {
+    commit_reading(true);
     APP.with(|app| {
         let mut app = app.borrow_mut();
         if app.panel.is_none() {
@@ -1377,7 +1595,7 @@ unsafe fn panel_pointer_up(hwnd: HWND, pointer: PanelPointer, screen: POINT) {
     };
 
     // The borrow is released: emitting input must not run under it.
-    dispatch(outputs);
+    dispatch_direct(outputs);
     release_capture_if_idle(hwnd);
     invalidate(hwnd);
 }
@@ -1446,6 +1664,10 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         panel_pointer_up(hwnd, pointer, screen_point(lparam));
         return;
     }
+    if let Some(pointer) = remove_strip_pointer(id) {
+        strip_pointer_up(hwnd, pointer, screen_point(lparam));
+        return;
+    }
 
     let Some(pointer) = remove_pointer(id) else {
         return;
@@ -1489,11 +1711,34 @@ unsafe fn pointer_up(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     invalidate(hwnd);
 }
 
-/// Emits outputs in order. Tab switches change the layout (and may move the
-/// IME state); everything else goes to `SendInput`. Must not be called while
-/// the APP borrow is held.
+/// Emits outputs in order. While the keyboard converts Japanese itself, kana
+/// first go into the reading (see [`Session::route`]). Tab switches change
+/// the layout (and may move the IME state); everything else goes to
+/// `SendInput`. Must not be called while the APP borrow is held.
 fn dispatch(outputs: Vec<Output>) {
-    for output in outputs {
+    dispatch_routed(outputs, false);
+}
+
+/// [`dispatch`] for outputs that must reach the app as they are (emoji
+/// panel picks); an open reading is sent first.
+fn dispatch_direct(outputs: Vec<Output>) {
+    dispatch_routed(outputs, true);
+}
+
+fn dispatch_routed(outputs: Vec<Output>, direct: bool) {
+    if outputs.is_empty() {
+        return;
+    }
+    let routed = APP.with(|app| {
+        let mut app = app.borrow_mut();
+        if direct || !app.own_conversion() {
+            app.session.route_direct(outputs)
+        } else {
+            app.session.route(outputs)
+        }
+    });
+
+    for output in routed.outputs {
         match output {
             Output::SwitchTab(identifier) => {
                 if let Some(open) = switch_tab(&identifier) {
@@ -1504,6 +1749,37 @@ fn dispatch(outputs: Vec<Output>) {
             other => sender::emit(&other),
         }
     }
+    // A tab switch may have left Japanese.
+    commit_reading(false);
+
+    if !routed.changed {
+        return;
+    }
+    let hwnd = keyboard_hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
+    if routed.reading_changed {
+        ensure_converter(hwnd);
+    }
+    let frame = unsafe { strip_frame(hwnd) };
+    APP.with(|app| {
+        let mut app = app.borrow_mut();
+        let app = &mut *app;
+        if routed.reading_changed {
+            app.strip_scroll = 0.0;
+            if app.session.is_composing() {
+                if let Some(converter) = app.converter.as_ref() {
+                    converter.request(app.session.reading());
+                }
+            }
+        }
+        // Keep the candidate picked with Space in view.
+        if let (Some(selected), Some((width, bar))) = (app.session.selected(), frame) {
+            app.strip_scroll = strip_layout(app, width, bar).reveal(selected, app.strip_scroll);
+        }
+    });
+    invalidate(hwnd);
 }
 
 /// Switches to the layout with `identifier` when it exists. Returns the IME
@@ -1518,6 +1794,7 @@ fn switch_tab(identifier: &str) -> Option<bool> {
         let change = ime::change_for_switch(
             &app.layouts[app.current].language,
             &app.layouts[index].language,
+            app.config.candidate_bar,
         );
         app.current = index;
         app.composer.reset();
@@ -1792,9 +2069,16 @@ unsafe fn paint(hwnd: HWND) {
         };
         let popup = active_popup(app);
         let cursor_bar = active_cursor_bar(app);
+        let cells = app.session.cells();
+        let strip = (!cells.is_empty()).then(|| StripView {
+            cells: &cells,
+            selected: app.session.selected(),
+            scroll: app.strip_scroll,
+        });
         let layout = &app.layouts[app.current];
-        app.renderer
-            .draw(hwnd, layout, &pressed, guide, popup, cursor_bar, bar_height);
+        app.renderer.draw(
+            hwnd, layout, &pressed, guide, popup, cursor_bar, strip, bar_height,
+        );
     });
 
     let _ = EndPaint(hwnd, &paint_struct);
@@ -1807,16 +2091,16 @@ mod tests {
     #[test]
     fn scale_percent_is_identity_at_full_scale_and_96_dpi() {
         assert_eq!(scale_percent(360, 100, 96), 360);
-        assert_eq!(window_size_px(96, 100), (360, 288));
+        assert_eq!(window_size_px(96, 100), (360, 296));
     }
 
     #[test]
     fn scale_percent_combines_dpi_and_percent() {
         // 150% DPI and 200% window scale triple the size again.
-        assert_eq!(window_size_px(144, 200), (1080, 864));
-        assert_eq!(window_size_px(96, 70), (252, 202));
-        assert_eq!(bar_height_px(96, 100), 28);
-        assert_eq!(bar_height_px(192, 150), 84);
+        assert_eq!(window_size_px(144, 200), (1080, 888));
+        assert_eq!(window_size_px(96, 70), (252, 207));
+        assert_eq!(bar_height_px(96, 100), 36);
+        assert_eq!(bar_height_px(192, 150), 108);
     }
 
     #[test]

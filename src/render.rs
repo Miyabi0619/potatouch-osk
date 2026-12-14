@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
 };
@@ -29,6 +30,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use crate::conversion::StripLayout;
 use crate::emoji::{self, BarButton, Hit, Panel};
 use crate::flick::FlickDir;
 use crate::fullkb::{self, Latch, Modifier, Sticky};
@@ -101,6 +103,8 @@ const KEY_LOCKED: D2D1_COLOR_F = rgb(0x1A, 0x73, 0xE8);
 const CURSOR_BAR_LABEL: &str = "\u{2190}   \u{2192}";
 /// Segoe Fluent Icons "keyboard" glyph of the full-keyboard button.
 const KEYBOARD_GLYPH: &str = "\u{E765}";
+/// Height of the candidate strip text as a fraction of the bar height.
+pub(crate) const STRIP_TEXT_SCALE: f32 = 0.5;
 /// Icon size on the drag bar as a fraction of the bar height.
 const BAR_ICON_SCALE: f32 = 0.6;
 
@@ -147,6 +151,8 @@ struct TextFormats {
     icon: IDWriteTextFormat,
     /// Icon format for the drag bar buttons.
     bar_icon: IDWriteTextFormat,
+    /// Candidate strip text on the drag bar.
+    strip: IDWriteTextFormat,
     key_height: f32,
     bar_height: f32,
 }
@@ -179,6 +185,17 @@ pub(crate) struct PopupView {
     pub key: usize,
     /// Index of the highlighted variation.
     pub selected: usize,
+}
+
+/// The candidate strip that replaces the drag bar while a reading is open.
+#[derive(Clone, Copy)]
+pub(crate) struct StripView<'a> {
+    /// The reading, then its candidates.
+    pub cells: &'a [&'a str],
+    /// The cell picked with Space, if any.
+    pub selected: Option<usize>,
+    /// Horizontal scroll in pixels.
+    pub scroll: f32,
 }
 
 /// Direct2D renderer for the keyboard window.
@@ -223,6 +240,7 @@ impl Renderer {
     /// in pixels of the drag bar above the key area. `popup` is the
     /// long-press variation row, if one is open. `cursor_bar` is the key
     /// held as a cursor bar (long-pressed space), which shows arrows.
+    /// `strip` replaces the drag bar with conversion candidates.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
         &mut self,
@@ -232,6 +250,7 @@ impl Renderer {
         guide: Option<(usize, FlickDir)>,
         popup: Option<PopupView>,
         cursor_bar: Option<usize>,
+        strip: Option<StripView>,
         bar_height: f32,
     ) {
         let mut client = RECT::default();
@@ -263,7 +282,7 @@ impl Renderer {
             bar_height,
             keys_height,
         };
-        if self.paint(layout, pressed, guide, popup, cursor_bar, frame) {
+        if self.paint(layout, pressed, guide, popup, cursor_bar, strip, frame) {
             self.drop_target();
         }
     }
@@ -628,6 +647,7 @@ impl Renderer {
 
     /// Draws one frame. Returns `true` when the render target must be
     /// recreated.
+    #[allow(clippy::too_many_arguments)]
     fn paint(
         &self,
         layout: &Layout,
@@ -635,6 +655,7 @@ impl Renderer {
         guide: Option<(usize, FlickDir)>,
         popup: Option<PopupView>,
         cursor_bar: Option<usize>,
+        strip: Option<StripView>,
         frame: Frame,
     ) -> bool {
         let (Some(target), Some(brushes), Some(text), Some(dwrite)) = (
@@ -651,7 +672,10 @@ impl Renderer {
             target.Clear(Some(&BACKGROUND));
         }
 
-        draw_bar(target, brushes, text, dwrite, frame);
+        match strip {
+            Some(strip) => draw_strip(target, brushes, text, dwrite, strip, frame),
+            None => draw_bar(target, brushes, text, dwrite, frame),
+        }
 
         for (index, entry) in layout.interface.keys.iter().enumerate() {
             let Some(rect) = key_cell(layout, index, frame) else {
@@ -791,6 +815,83 @@ fn draw_bar(
         KEYBOARD_GLYPH,
         keyboard_button_rect(frame.bar_height),
     );
+}
+
+/// Draws the candidate strip in place of the drag bar: the reading
+/// (underlined) and then its candidates, scrolled sideways. The cell picked
+/// with Space is highlighted.
+fn draw_strip(
+    target: &ID2D1HwndRenderTarget,
+    brushes: &Brushes,
+    text: &TextFormats,
+    dwrite: &IDWriteFactory,
+    strip: StripView,
+    frame: Frame,
+) {
+    if frame.bar_height <= 0.0 {
+        return;
+    }
+    let bar = RectF {
+        x: 0.0,
+        y: 0.0,
+        w: frame.width,
+        h: frame.bar_height,
+    };
+    unsafe {
+        target.FillRectangle(&to_rect(bar), &brushes.bar);
+        target.PushAxisAlignedClip(&to_rect(bar), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+
+    let font = frame.bar_height * STRIP_TEXT_SCALE;
+    let layout = StripLayout::new(strip.cells, font, frame.width);
+    let line = (frame.bar_height * 0.04).max(1.0);
+    for (index, cell) in strip.cells.iter().enumerate() {
+        let x = layout.lefts[index] - strip.scroll;
+        let w = layout.widths[index];
+        if x + w <= 0.0 || x >= frame.width {
+            continue;
+        }
+        let rect = RectF {
+            x,
+            y: 0.0,
+            w,
+            h: frame.bar_height,
+        };
+        let brush = if strip.selected == Some(index) {
+            fill_rounded(target, &brushes.selected, inset(rect, GAP_RATIO));
+            &brushes.dark
+        } else {
+            &brushes.label
+        };
+        draw_text(dwrite, target, brush, &text.strip, cell, rect);
+        if index == 0 {
+            // The reading is not sent yet; underline it like an IME does.
+            let underline = RectF {
+                x: x + font * 0.6,
+                y: frame.bar_height * 0.8,
+                w: (w - font * 1.2).max(0.0),
+                h: line,
+            };
+            unsafe {
+                target.FillRectangle(&to_rect(underline), brush);
+            }
+        }
+        if index + 1 < strip.cells.len() {
+            let separator = RectF {
+                x: x + w - line * 0.5,
+                y: frame.bar_height * 0.25,
+                w: line,
+                h: frame.bar_height * 0.5,
+            };
+            unsafe {
+                target.FillRectangle(&to_rect(separator), &brushes.grip);
+            }
+        }
+    }
+
+    unsafe {
+        target.PopAxisAlignedClip();
+    }
 }
 
 /// Draws the flick guide for the pressed key `index`: the key itself is
@@ -1027,6 +1128,7 @@ fn create_text_formats(
     let main_size = (key_height * MAIN_SCALE).max(1.0);
     let direction_size = (key_height * DIRECTION_SCALE).max(1.0);
     let bar_icon_size = (bar_height * BAR_ICON_SCALE).max(1.0);
+    let strip_size = (bar_height * STRIP_TEXT_SCALE).max(1.0);
 
     Ok(TextFormats {
         main: create_text_format(factory, TEXT_FONT, main_size, DWRITE_TEXT_ALIGNMENT_CENTER)?,
@@ -1043,6 +1145,7 @@ fn create_text_formats(
             bar_icon_size,
             DWRITE_TEXT_ALIGNMENT_CENTER,
         )?,
+        strip: create_text_format(factory, TEXT_FONT, strip_size, DWRITE_TEXT_ALIGNMENT_CENTER)?,
         key_height,
         bar_height,
     })
