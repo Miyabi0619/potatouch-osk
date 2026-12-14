@@ -2,7 +2,15 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "インストーラーを付けるリリースのタグ (例: v0.1.0 または 0.1.0)"
+        required: true
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: write
@@ -12,6 +20,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -20,7 +30,7 @@ jobs:
       - name: Check that the tag matches the app version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}".TrimStart("v")
+          $tag = $env:RELEASE_TAG.TrimStart("v")
           $iss = Select-String -Path installer\potatouch.iss -Pattern '#define MyAppVersion "(.+)"'
           $issVersion = $iss.Matches[0].Groups[1].Value
           $cargo = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"'
@@ -52,7 +62,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $installer = Get-ChildItem dist\*.exe | Select-Object -First 1
           $existing = @(gh release list --limit 100 --json tagName --jq ".[].tagName")
           if ($existing -contains $tag) {
