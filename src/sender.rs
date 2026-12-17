@@ -75,7 +75,15 @@ fn unicode_input(unit: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 
 /// Emits one output via SendInput. `Output::SwitchTab` is ignored here
 /// (the window handles it). Each call issues at most one SendInput call.
+/// Text is handed to the potatouch text service instead when it is the
+/// input method of the foreground window (see [`crate::tip_link`]).
 pub fn emit(output: &Output) {
+    // Text goes straight into the app when potatouch is its input method.
+    if let Output::Unicode(text) = output {
+        if crate::tip_link::commit(text) {
+            return;
+        }
+    }
     let inputs = build_inputs(output);
     if inputs.is_empty() {
         return;

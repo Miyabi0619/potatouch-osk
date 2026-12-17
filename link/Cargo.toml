@@ -1,0 +1,8 @@
+[package]
+name = "potatouch-link"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Names shared by the potatouch keyboard and its text service."
+
+[dependencies]

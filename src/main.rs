@@ -20,6 +20,7 @@ mod romaji;
 mod sender;
 mod settings;
 mod startup;
+mod tip_link;
 mod tray;
 mod window;
 
