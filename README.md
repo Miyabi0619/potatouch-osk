@@ -12,6 +12,13 @@ cargo build --release
 
 生成物は `target/release/potatouch.exe` です。
 
+入力方式（TSF のテキストサービス）としての DLL は次でビルドします。登録の手順は [docs/tsf.md](docs/tsf.md) にあります。
+
+```
+cargo build --release -p potatouch-tip
+cargo build --release -p potatouch-tip --target i686-pc-windows-msvc
+```
+
 ## ライセンス
 
 MIT License です。詳しくは [LICENSE](LICENSE) を見てください。

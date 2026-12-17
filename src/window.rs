@@ -606,7 +606,7 @@ fn flush_recents() {
 }
 
 /// Handle of the keyboard window (invalid before [`create`]).
-fn keyboard_hwnd() -> HWND {
+pub(crate) fn keyboard_hwnd() -> HWND {
     HWND(KEYBOARD_HWND.load(Ordering::Relaxed) as *mut c_void)
 }
 

@@ -14,6 +14,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: i686-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -23,15 +24,31 @@ jobs:
 
       - name: Clippy
         shell: pwsh
-        run: cargo clippy --all-targets --release -- -D warnings
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
 
       - name: Tests
         shell: pwsh
-        run: cargo test --release
+        run: cargo test --workspace --release
 
       - name: Build
         shell: pwsh
         run: cargo build --release
+
+      - name: Build input method DLLs
+        shell: pwsh
+        run: |
+          cargo build --release -p potatouch-tip
+          cargo build --release -p potatouch-tip --target i686-pc-windows-msvc
+          New-Item -ItemType Directory -Force dist-tip\x64, dist-tip\x86 | Out-Null
+          Copy-Item target\release\potatouch_tip.dll dist-tip\x64\
+          Copy-Item target\i686-pc-windows-msvc\release\potatouch_tip.dll dist-tip\x86\
+          Get-ChildItem -Recurse dist-tip -Filter *.dll | ForEach-Object { Write-Host ("{0}: {1:N1} KB" -f $_.FullName, ($_.Length / 1KB)) }
+
+      - name: Upload input method DLLs
+        uses: actions/upload-artifact@v4
+        with:
+          name: potatouch-tip
+          path: dist-tip/
 
       - name: Report binary size
         shell: pwsh
