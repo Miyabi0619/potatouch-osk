@@ -24,6 +24,8 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
 
@@ -43,7 +45,10 @@ jobs:
 
       - name: Build
         shell: pwsh
-        run: cargo build --release
+        run: |
+          cargo build --release
+          cargo build --release -p potatouch-tip
+          cargo build --release -p potatouch-tip --target i686-pc-windows-msvc
 
       - name: Build installer
         shell: pwsh

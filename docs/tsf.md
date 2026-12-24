@@ -34,31 +34,27 @@ potatouch を、設定の「既定の入力方式の上書き」に Google 日�
 | T3 | 入力欄に触れたら自動でキーボードを出す（DLL がフォーカスの変化をキーボードに知らせる） | 未着手 |
 | T4 | 読みを未確定文字列としてアプリに表示し、物理キーボードのローマ字入力を受け持つ | 未着手 |
 | T5 | 変換エンジンを Mozc に差し替える | 未着手 |
-| - | 管理者権限で DLL を登録するインストーラー（今のインストーラーはユーザー単位で、管理者権限を使わない） | 未着手 |
+| - | 管理者権限で DLL を登録するインストーラー | このブランチ |
 
 ## 試し方
 
-CI の成果物 `potatouch-tip` に `x64\potatouch_tip.dll` と `x86\potatouch_tip.dll` が入っている。
+CI の成果物 `potatouch-setup` のインストーラーを使う。起動時に管理者の確認が出る。
 
-1. 二つの DLL を、あとで動かさない場所に置く。ストアアプリからも読めるよう `C:\Program Files` の下がよい（例: `C:\Program Files\potatouch\tip\x64` と `...\x86`）
-2. 管理者の PowerShell で登録する
+- `C:\Program Files\potatouch` に `potatouch.exe` と、`tip\x64`、`tip\x86` の DLL を入れる
+- 2つの DLL を登録する（Inno Setup の `regserver`）
+- `InstallLayoutOrTip` で、インストールしたユーザーの入力方式一覧に「日本語 - potatouch」を足す
+- 0.2.0 までのユーザー単位のインストール（`%LOCALAPPDATA%\Programs\potatouch`）があれば、先にアンインストールする
+
+アンインストールすると、一覧から外し、DLL の登録を解除して消す。アプリが DLL を読み込んだままのときは、消すのと入れ替えるのは次の再起動のときになる。
+
+インストーラーを使わずに試すときは、成果物 `potatouch-tip` の DLL を置いて、管理者の PowerShell で登録する。
 
 ```
 regsvr32 "C:\Program Files\potatouch\tip\x64\potatouch_tip.dll"
 C:\Windows\SysWOW64\regsvr32.exe "C:\Program Files\potatouch\tip\x86\potatouch_tip.dll"
 ```
 
-3. 「設定 > 時刻と言語 > 入力 > キーボードの詳細設定」の一覧に「日本語 - potatouch」が出るか見る。出ないときは「時刻と言語 > 言語と地域 > 日本語 > 言語のオプション」の「キーボードの追加」から potatouch を足す（この画面の場所は未確認）
-4. メモ帳などで入力方式を potatouch に切り替え（Win + Space）、`potatouch.exe` のキーボードから打つ
-
-外すとき（DLL を入れ替える前も）:
-
-```
-regsvr32 /u "C:\Program Files\potatouch\tip\x64\potatouch_tip.dll"
-C:\Windows\SysWOW64\regsvr32.exe /u "C:\Program Files\potatouch\tip\x86\potatouch_tip.dll"
-```
-
-読み込んだアプリが DLL を掴んだままになるので、入れ替えはアプリを閉じるか、サインインし直してから行う。
+外すときは同じコマンドに `/u` を付ける。この方法では一覧への追加は行われないので、「時刻と言語 > 言語と地域 > 日本語 > 言語のオプション」の「キーボードの追加」から potatouch を足す。
 
 ## 確認すること
 
