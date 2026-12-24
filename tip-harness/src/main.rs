@@ -50,7 +50,9 @@ mod harness {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, HKL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        LoadKeyboardLayoutW, SetFocus, HKL, KLF_ACTIVATE,
+    };
     use windows::Win32::UI::TextServices::{
         CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITfInputProcessorProfileMgr,
         ITfInputProcessorProfiles, ITfThreadMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE,
@@ -75,7 +77,18 @@ mod harness {
             .ok()
             .map_err(|error| format!("CoInitializeEx: {error}"))?;
 
-        install_layout_or_tip();
+        // CI machines have only English; the Japanese profile needs Japanese
+        // among this user's input languages.
+        install_layout_or_tip("0x0411:00000411;");
+        match unsafe { LoadKeyboardLayoutW(w!("00000411"), KLF_ACTIVATE) } {
+            Ok(layout) => println!("Japanese keyboard layout loaded: {:?}", layout.0),
+            Err(error) => println!("LoadKeyboardLayoutW: {error}"),
+        }
+        install_layout_or_tip(&format!(
+            "0x{PROFILE_LANGID:04X}:{{{:?}}}{{{:?}}};",
+            GUID::from_u128(TEXT_SERVICE_CLSID),
+            GUID::from_u128(PROFILE_GUID)
+        ));
 
         // RichEdit talks to TSF itself once SES_USECTF is on, like a modern
         // app. A plain EDIT box would depend on the IMM bridge instead.
@@ -204,14 +217,11 @@ mod harness {
         .map_err(|error| format!("ActivateProfile: {newer}; ActivateLanguageProfile: {error}"))
     }
 
-    /// Adds potatouch to this user's input methods, as the installer does.
-    fn install_layout_or_tip() {
+    /// Adds a keyboard layout or text service to this user's input methods,
+    /// as the installer does for potatouch.
+    fn install_layout_or_tip(entry: &str) {
         type InstallLayoutOrTip = unsafe extern "system" fn(PCWSTR, u32) -> i32;
-        let profile = HSTRING::from(format!(
-            "0x{PROFILE_LANGID:04X}:{{{:?}}}{{{:?}}};",
-            GUID::from_u128(TEXT_SERVICE_CLSID),
-            GUID::from_u128(PROFILE_GUID)
-        ));
+        let profile = HSTRING::from(entry);
         unsafe {
             let Ok(input) = LoadLibraryW(w!("input.dll")) else {
                 println!("input.dll not found");
