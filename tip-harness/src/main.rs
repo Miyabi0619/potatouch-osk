@@ -2,7 +2,8 @@
 //! way the keyboard does, end to end:
 //!
 //! 1. adds potatouch to this user's input methods (as the installer does),
-//! 2. opens an edit box and makes potatouch its input method,
+//! 2. opens a TSF-aware edit box (RichEdit with TSF on) and makes potatouch
+//!    its input method,
 //! 3. finds the text service's sink window on this thread,
 //! 4. sends it the text the way `potatouch.exe` does (`WM_COPYDATA` from a
 //!    window of the keyboard's class), and
@@ -51,9 +52,9 @@ mod harness {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, HKL};
     use windows::Win32::UI::TextServices::{
-        CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD,
-        TF_INPUTPROCESSORPROFILE, TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS,
-        TF_PROFILETYPE_INPUTPROCESSOR,
+        CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITfInputProcessorProfileMgr,
+        ITfInputProcessorProfiles, ITfThreadMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE,
+        TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS, TF_PROFILETYPE_INPUTPROCESSOR,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetWindowTextLengthW,
@@ -65,6 +66,10 @@ mod harness {
     /// Text typed through the text service.
     const TEXT: &str = "ぽてとテスト";
 
+    /// RichEdit's `EM_SETEDITSTYLE` and its "use TSF" style.
+    const EM_SETEDITSTYLE: u32 = 0x0400 + 204;
+    const SES_USECTF: usize = 0x0001_0000;
+
     pub fn run() -> Result<(), String> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
             .ok()
@@ -72,10 +77,14 @@ mod harness {
 
         install_layout_or_tip();
 
+        // RichEdit talks to TSF itself once SES_USECTF is on, like a modern
+        // app. A plain EDIT box would depend on the IMM bridge instead.
+        unsafe { LoadLibraryW(w!("Msftedit.dll")) }
+            .map_err(|error| format!("Msftedit.dll: {error}"))?;
         let edit = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("EDIT"),
+                w!("RICHEDIT50W"),
                 w!(""),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 100,
@@ -89,6 +98,15 @@ mod harness {
             )
         }
         .map_err(|error| format!("edit box: {error}"))?;
+        let style = unsafe {
+            SendMessageW(
+                edit,
+                EM_SETEDITSTYLE,
+                Some(WPARAM(SES_USECTF)),
+                Some(LPARAM(SES_USECTF as isize)),
+            )
+        };
+        println!("RichEdit styles {:#x}", style.0);
         unsafe {
             let _ = ShowWindow(edit, SW_SHOW);
             let foreground = SetForegroundWindow(edit).as_bool();
@@ -101,19 +119,17 @@ mod harness {
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
         }
         .map_err(|error| format!("profile manager: {error}"))?;
-        let clsid = GUID::from_u128(TEXT_SERVICE_CLSID);
-        let profile = GUID::from_u128(PROFILE_GUID);
-        unsafe {
-            profiles.ActivateProfile(
-                TF_PROFILETYPE_INPUTPROCESSOR,
-                PROFILE_LANGID,
-                &clsid,
-                &profile,
-                HKL::default(),
-                TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
-            )
+        // TSF must run on this thread before a profile can be switched to.
+        // RichEdit starts it; this makes sure, and is harmless if it did.
+        let thread_mgr: ITfThreadMgr =
+            unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|error| format!("thread manager: {error}"))?;
+        match unsafe { thread_mgr.Activate() } {
+            Ok(client) => println!("thread manager active, client {client}"),
+            Err(error) => println!("ITfThreadMgr::Activate: {error}"),
         }
-        .map_err(|error| format!("ActivateProfile: {error}"))?;
+        print_active_profile(&profiles);
+        activate_potatouch(&profiles)?;
         println!("profile activated");
         pump(Duration::from_millis(300));
         print_active_profile(&profiles);
@@ -154,6 +170,38 @@ mod harness {
             ));
         }
         Ok(())
+    }
+
+    /// Makes potatouch the input method of this process. Tries the newer
+    /// profile manager first, then the older language profile call.
+    fn activate_potatouch(profiles: &ITfInputProcessorProfileMgr) -> Result<(), String> {
+        let clsid = GUID::from_u128(TEXT_SERVICE_CLSID);
+        let profile = GUID::from_u128(PROFILE_GUID);
+        let newer = unsafe {
+            profiles.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                PROFILE_LANGID,
+                &clsid,
+                &profile,
+                HKL::default(),
+                TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+            )
+        };
+        let Err(newer) = newer else {
+            return Ok(());
+        };
+        println!("ActivateProfile: {newer}");
+        let older: ITfInputProcessorProfiles = unsafe {
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|error| format!("profiles: {error}"))?;
+        unsafe {
+            if let Err(error) = older.ChangeCurrentLanguage(PROFILE_LANGID) {
+                println!("ChangeCurrentLanguage: {error}");
+            }
+            older.ActivateLanguageProfile(&clsid, PROFILE_LANGID, &profile)
+        }
+        .map_err(|error| format!("ActivateProfile: {newer}; ActivateLanguageProfile: {error}"))
     }
 
     /// Adds potatouch to this user's input methods, as the installer does.
