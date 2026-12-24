@@ -100,6 +100,8 @@ jobs:
           $dll = (Resolve-Path target\release\potatouch_tip.dll).Path
           $reg = Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
           if ($reg.ExitCode -ne 0) { Write-Error "regsvr32 failed with $($reg.ExitCode)"; exit 1 }
+          reg query "HKLM\Software\Classes\CLSID\{C298189E-FED7-4EC4-AB29-FE0C3AA3294E}" /s
+          reg query "HKLM\SOFTWARE\Microsoft\CTF\TIP\{C298189E-FED7-4EC4-AB29-FE0C3AA3294E}" /s
           & target\release\potatouch-tip-harness.exe
           $code = $LASTEXITCODE
           Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/u', '/s', "`"$dll`"" -Wait | Out-Null
