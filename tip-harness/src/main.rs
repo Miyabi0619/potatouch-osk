@@ -330,12 +330,15 @@ mod harness {
             return Ok(());
         };
         println!("{ime}");
+        // A keyboard layout profile has no CLSID or profile GUID: both are
+        // GUID_NULL, passed by pointer like any other.
+        let none = GUID::zeroed();
         unsafe {
             profiles.ActivateProfile(
                 TF_PROFILETYPE_KEYBOARDLAYOUT,
                 PROFILE_LANGID,
-                std::ptr::null(),
-                std::ptr::null(),
+                &none,
+                &none,
                 japanese_layout,
                 TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
             )
