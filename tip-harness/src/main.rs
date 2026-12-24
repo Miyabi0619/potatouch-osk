@@ -1,0 +1,277 @@
+//! Checks on Windows that `potatouch_tip.dll` inserts text handed to it the
+//! way the keyboard does, end to end:
+//!
+//! 1. adds potatouch to this user's input methods (as the installer does),
+//! 2. opens an edit box and makes potatouch its input method,
+//! 3. finds the text service's sink window on this thread,
+//! 4. sends it the text the way `potatouch.exe` does (`WM_COPYDATA` from a
+//!    window of the keyboard's class), and
+//! 5. checks that the sink accepted the text and that the edit box holds it.
+//!
+//! The DLL must be registered first (`regsvr32`). Prints each step and exits
+//! with 1 on failure. CI runs it for the 64-bit and the 32-bit DLL.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    match harness::run() {
+        Ok(()) => {
+            println!("PASS");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("FAIL: {message}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("potatouch-tip-harness only runs on Windows");
+}
+
+#[cfg(windows)]
+mod harness {
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    use potatouch_link::{
+        COMMIT_ACCEPTED, COPYDATA_COMMIT_TEXT, KEYBOARD_WINDOW_CLASS, PROFILE_GUID, PROFILE_LANGID,
+        SINK_WINDOW_CLASS, TEXT_SERVICE_CLSID,
+    };
+    use windows::core::{s, w, GUID, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, HKL};
+    use windows::Win32::UI::TextServices::{
+        CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD,
+        TF_INPUTPROCESSORPROFILE, TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS,
+        TF_PROFILETYPE_INPUTPROCESSOR,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, PeekMessageW, RegisterClassW, SendMessageW,
+        SetForegroundWindow, ShowWindow, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, SW_SHOW,
+        WINDOW_EX_STYLE, WM_COPYDATA, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    /// Text typed through the text service.
+    const TEXT: &str = "ぽてとテスト";
+
+    pub fn run() -> Result<(), String> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .map_err(|error| format!("CoInitializeEx: {error}"))?;
+
+        install_layout_or_tip();
+
+        let edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!(""),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                100,
+                400,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|error| format!("edit box: {error}"))?;
+        unsafe {
+            let _ = ShowWindow(edit, SW_SHOW);
+            let foreground = SetForegroundWindow(edit).as_bool();
+            let _ = SetFocus(Some(edit));
+            println!("edit box created, foreground={foreground}");
+        }
+        pump(Duration::from_millis(300));
+
+        let profiles: ITfInputProcessorProfileMgr = unsafe {
+            CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
+        }
+        .map_err(|error| format!("profile manager: {error}"))?;
+        let clsid = GUID::from_u128(TEXT_SERVICE_CLSID);
+        let profile = GUID::from_u128(PROFILE_GUID);
+        unsafe {
+            profiles.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                PROFILE_LANGID,
+                &clsid,
+                &profile,
+                HKL::default(),
+                TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+            )
+        }
+        .map_err(|error| format!("ActivateProfile: {error}"))?;
+        println!("profile activated");
+        pump(Duration::from_millis(300));
+        print_active_profile(&profiles);
+
+        let sink = wait_for_sink(Duration::from_secs(5))
+            .ok_or("no sink window on this thread: the text service did not start")?;
+        println!("sink window found");
+
+        let sender = keyboard_window()?;
+        let units: Vec<u16> = TEXT.encode_utf16().collect();
+        let data = COPYDATASTRUCT {
+            dwData: COPYDATA_COMMIT_TEXT,
+            cbData: (units.len() * 2) as u32,
+            lpData: units.as_ptr() as *mut c_void,
+        };
+        let answer = unsafe {
+            SendMessageW(
+                sink,
+                WM_COPYDATA,
+                Some(WPARAM(sender.0 as usize)),
+                Some(LPARAM(&data as *const COPYDATASTRUCT as isize)),
+            )
+        };
+        println!("sink answered {}", answer.0);
+        pump(Duration::from_millis(300));
+
+        let typed = window_text(edit);
+        println!("edit box holds {typed:?}");
+        if answer.0 != COMMIT_ACCEPTED {
+            return Err(format!(
+                "the sink did not accept the text (answer {})",
+                answer.0
+            ));
+        }
+        if typed != TEXT {
+            return Err(format!(
+                "expected {TEXT:?} in the edit box, found {typed:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds potatouch to this user's input methods, as the installer does.
+    fn install_layout_or_tip() {
+        type InstallLayoutOrTip = unsafe extern "system" fn(PCWSTR, u32) -> i32;
+        let profile = HSTRING::from(format!(
+            "0x{PROFILE_LANGID:04X}:{{{:?}}}{{{:?}}};",
+            GUID::from_u128(TEXT_SERVICE_CLSID),
+            GUID::from_u128(PROFILE_GUID)
+        ));
+        unsafe {
+            let Ok(input) = LoadLibraryW(w!("input.dll")) else {
+                println!("input.dll not found");
+                return;
+            };
+            let Some(function) = GetProcAddress(input, s!("InstallLayoutOrTip")) else {
+                println!("InstallLayoutOrTip not found");
+                return;
+            };
+            let function: InstallLayoutOrTip = std::mem::transmute(function);
+            let ok = function(PCWSTR(profile.as_ptr()), 0);
+            println!("InstallLayoutOrTip({profile:?}) -> {ok}");
+        }
+    }
+
+    fn print_active_profile(profiles: &ITfInputProcessorProfileMgr) {
+        let mut active = TF_INPUTPROCESSORPROFILE::default();
+        match unsafe { profiles.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active) } {
+            Ok(()) => println!(
+                "active keyboard profile: langid={:#06x} clsid={:?}",
+                active.langid, active.clsid
+            ),
+            Err(error) => println!("GetActiveProfile: {error}"),
+        }
+    }
+
+    /// Runs this thread's messages for `duration`.
+    fn pump(duration: Duration) {
+        let end = Instant::now() + duration;
+        let mut message = MSG::default();
+        while Instant::now() < end {
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The text service's sink window on this thread, waiting up to `limit`.
+    fn wait_for_sink(limit: Duration) -> Option<HWND> {
+        let end = Instant::now() + limit;
+        let thread = unsafe { GetCurrentThreadId() };
+        let class = HSTRING::from(SINK_WINDOW_CLASS);
+        while Instant::now() < end {
+            let mut after: Option<HWND> = None;
+            while let Ok(sink) = unsafe {
+                FindWindowExW(
+                    Some(HWND_MESSAGE),
+                    after,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR::null(),
+                )
+            } {
+                if unsafe { GetWindowThreadProcessId(sink, None) } == thread {
+                    return Some(sink);
+                }
+                after = Some(sink);
+            }
+            pump(Duration::from_millis(100));
+        }
+        None
+    }
+
+    /// A window of the keyboard's class, which the sink requires as sender.
+    fn keyboard_window() -> Result<HWND, String> {
+        unsafe extern "system" fn window_proc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        let class = HSTRING::from(KEYBOARD_WINDOW_CLASS);
+        unsafe {
+            let window_class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: PCWSTR(class.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&window_class);
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                &class,
+                &class,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|error| format!("keyboard window: {error}"))
+    }
+
+    fn window_text(hwnd: HWND) -> String {
+        unsafe {
+            let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+            let mut buffer = vec![0u16; length + 1];
+            let copied = GetWindowTextW(hwnd, &mut buffer).max(0) as usize;
+            String::from_utf16_lossy(&buffer[..copied])
+        }
+    }
+}

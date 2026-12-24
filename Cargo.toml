@@ -40,7 +40,7 @@ windows = { version = "0.101.0", features = [
 ] }
 
 [workspace]
-members = [".", "link", "tip"]
+members = [".", "link", "tip", "tip-harness"]
 
 [profile.release]
 opt-level = "s"

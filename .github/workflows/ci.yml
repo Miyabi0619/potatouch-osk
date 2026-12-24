@@ -87,3 +87,34 @@ jobs:
       - name: Verify generated layouts are up to date
         shell: pwsh
         run: git diff --exit-code -- layouts
+
+      # Registers each DLL, has it insert text into an edit box the way the
+      # keyboard hands it text, and checks the edit box (tip-harness).
+      - name: Input method end-to-end test (64-bit)
+        shell: pwsh
+        run: |
+          cargo build --release -p potatouch-tip-harness
+          $dll = (Resolve-Path target\release\potatouch_tip.dll).Path
+          $reg = Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
+          if ($reg.ExitCode -ne 0) { Write-Error "regsvr32 failed with $($reg.ExitCode)"; exit 1 }
+          & target\release\potatouch-tip-harness.exe
+          $code = $LASTEXITCODE
+          Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/u', '/s', "`"$dll`"" -Wait | Out-Null
+          exit $code
+
+      - name: Input method end-to-end test (32-bit)
+        shell: pwsh
+        run: |
+          cargo build --release -p potatouch-tip-harness --target i686-pc-windows-msvc
+          $dll = (Resolve-Path target\i686-pc-windows-msvc\release\potatouch_tip.dll).Path
+          $reg = Start-Process "$env:WINDIR\SysWOW64\regsvr32.exe" -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
+          if ($reg.ExitCode -ne 0) { Write-Error "regsvr32 failed with $($reg.ExitCode)"; exit 1 }
+          & target\i686-pc-windows-msvc\release\potatouch-tip-harness.exe
+          $code = $LASTEXITCODE
+          Start-Process "$env:WINDIR\SysWOW64\regsvr32.exe" -ArgumentList '/u', '/s', "`"$dll`"" -Wait | Out-Null
+          exit $code
+
+      - name: Show the input method log
+        if: always()
+        shell: pwsh
+        run: Get-Content "$env:LOCALAPPDATA\potatouch\trace\tip.log" -ErrorAction SilentlyContinue

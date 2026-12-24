@@ -8,7 +8,8 @@ potatouch を、設定の「既定の入力方式の上書き」に Google 日�
 |---|---|
 | `potatouch.exe` | これまでどおりのキーボード画面。読みと変換候補もここで持つ |
 | `potatouch_tip.dll`（`tip/`） | 入力方式の本体。potatouch を選んだアプリの中に Windows が読み込む |
-| `potatouch-link`（`link/`） | 上の二つが共有する名前（ウィンドウクラス、メッセージの種類） |
+| `potatouch-link`（`link/`） | 上の二つが共有する名前（ウィンドウクラス、メッセージの種類、CLSID） |
+| `potatouch-tip-harness`（`tip-harness/`） | CI の通しテスト。登録した DLL を入力欄で有効にし、キーボードと同じ方法で文字を渡して、入ったかを確かめる |
 
 - DLL は、有効になっているスレッドごとにメッセージ専用ウィンドウ（クラス `PotatouchTipSink`）を一つ持つ
 - キーボードは文字を送るとき、前面のウィンドウと同じスレッドにあるこのウィンドウを探し、`WM_COPYDATA` で文字を渡す。DLL は TSF の編集セッションで、選択位置に文字を入れてカーソルをその後ろに置く
@@ -55,6 +56,13 @@ C:\Windows\SysWOW64\regsvr32.exe "C:\Program Files\potatouch\tip\x86\potatouch_t
 ```
 
 外すときは同じコマンドに `/u` を付ける。この方法では一覧への追加は行われないので、「時刻と言語 > 言語と地域 > 日本語 > 言語のオプション」の「キーボードの追加」から potatouch を足す。
+
+## ログ
+
+文字が入らないときは、次の2つのログに届け先と結果が残る。打った文字そのものは記録しない。
+
+- `%LOCALAPPDATA%\potatouch\trace\keyboard.log`: キーボードが前面のどのウィンドウに送ろうとし、受け取られたか
+- `%LOCALAPPDATA%\potatouch\trace\tip.log`: DLL が有効になったアプリと、文字を入れた結果
 
 ## 確認すること
 

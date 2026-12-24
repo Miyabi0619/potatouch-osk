@@ -21,7 +21,7 @@ use windows::Win32::UI::TextServices::{
 use crate::{CLSID_TEXT_SERVICE, DISPLAY_NAME, GUID_PROFILE};
 
 /// Japanese (Japan).
-const LANGID_JAPANESE: u16 = 0x0411;
+const LANGID_JAPANESE: u16 = potatouch_link::PROFILE_LANGID;
 
 /// Categories the text service belongs to. A keyboard TIP, offered in apps
 /// with the immersive (Store) model, with an input-mode icon in the tray.

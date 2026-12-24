@@ -32,10 +32,10 @@ use windows::Win32::System::LibraryLoader::{
 };
 
 /// CLSID of the text service.
-pub const CLSID_TEXT_SERVICE: GUID = GUID::from_u128(0xc298189e_fed7_4ec4_ab29_fe0c3aa3294e);
+pub const CLSID_TEXT_SERVICE: GUID = GUID::from_u128(potatouch_link::TEXT_SERVICE_CLSID);
 
 /// The Japanese language profile of the text service.
-pub const GUID_PROFILE: GUID = GUID::from_u128(0xe41017f2_018b_4117_92e6_592904c0bd2c);
+pub const GUID_PROFILE: GUID = GUID::from_u128(potatouch_link::PROFILE_GUID);
 
 /// Name shown in the input method lists ("日本語 - potatouch").
 pub const DISPLAY_NAME: &str = "potatouch";

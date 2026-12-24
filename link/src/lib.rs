@@ -12,6 +12,15 @@
 
 #![cfg_attr(not(test), no_std)]
 
+/// CLSID of the text service, as a 128-bit number.
+pub const TEXT_SERVICE_CLSID: u128 = 0xc298189e_fed7_4ec4_ab29_fe0c3aa3294e;
+
+/// GUID of the text service's Japanese profile, as a 128-bit number.
+pub const PROFILE_GUID: u128 = 0xe41017f2_018b_4117_92e6_592904c0bd2c;
+
+/// Language of the profile (Japanese).
+pub const PROFILE_LANGID: u16 = 0x0411;
+
 /// Window class of the keyboard window in `potatouch.exe`.
 pub const KEYBOARD_WINDOW_CLASS: &str = "PotatouchKeyboard";
 
