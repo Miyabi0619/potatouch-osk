@@ -10,7 +10,10 @@
 //! answers 1 when the text was handed to the app, and the keyboard falls back
 //! to `SendInput` otherwise (no sink, another input method, a hung app).
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "client")), no_std)]
+
+#[cfg(all(windows, feature = "client"))]
+pub mod client;
 
 /// CLSID of the text service, as a 128-bit number.
 pub const TEXT_SERVICE_CLSID: u128 = 0xc298189e_fed7_4ec4_ab29_fe0c3aa3294e;

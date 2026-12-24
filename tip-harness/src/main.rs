@@ -6,7 +6,12 @@
 //! 3. finds the text service's sink window on this thread,
 //! 4. sends it the text the way `potatouch.exe` does (`WM_COPYDATA` from a
 //!    window of the keyboard's class), and
-//! 5. checks that the sink accepted the text and that the edit box holds it.
+//! 5. checks that the sink accepted the text and that the edit box holds it,
+//! 6. does the same through the keyboard's own code (`potatouch_link::client`,
+//!    which finds the sink from the foreground window), and
+//! 7. switches to Microsoft IME and checks that the keyboard's code then
+//!    reports the text as not taken, which is when the keyboard falls back to
+//!    `SendInput`.
 //!
 //! The DLL must be registered first (`regsvr32`). Prints each step and exits
 //! with 1 on failure. CI runs it for the 64-bit and the 32-bit DLL.
@@ -58,14 +63,18 @@ mod harness {
         TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS, TF_PROFILETYPE_INPUTPROCESSOR,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, PeekMessageW, RegisterClassW, SendMessageW,
-        SetForegroundWindow, ShowWindow, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, SW_SHOW,
-        WINDOW_EX_STYLE, WM_COPYDATA, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetForegroundWindow,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PeekMessageW,
+        RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow,
+        TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
+        WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
     /// Text typed through the text service.
     const TEXT: &str = "ぽてとテスト";
+
+    /// Text typed through the keyboard's own code path.
+    const CLIENT_TEXT: &str = "けんしょう";
 
     pub fn run() -> Result<(), String> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
@@ -178,6 +187,39 @@ mod harness {
                 "expected {TEXT:?} in the edit box, found {typed:?}"
             ));
         }
+
+        // The keyboard's own code path, from the foreground window.
+        unsafe {
+            let _ = SetWindowTextW(edit, w!(""));
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != edit {
+            return Err(
+                "the edit box is not the foreground window, so the keyboard's path cannot be checked"
+                    .to_owned(),
+            );
+        }
+        let log = |line: &str| println!("  {line}");
+        let taken = potatouch_link::client::commit(CLIENT_TEXT, sender, &log);
+        pump(Duration::from_millis(300));
+        let typed = window_text(edit);
+        println!("keyboard path: taken={taken}, edit box holds {typed:?}");
+        if !taken || typed != CLIENT_TEXT {
+            return Err(format!(
+                "keyboard path: expected {CLIENT_TEXT:?} taken, found taken={taken} and {typed:?}"
+            ));
+        }
+
+        // With another input method there is no sink, so the keyboard must
+        // hear "not taken" and type the text itself.
+        switch_to_microsoft_ime(&profiles)?;
+        pump(Duration::from_millis(500));
+        print_active_profile(&profiles);
+        let taken = potatouch_link::client::commit(CLIENT_TEXT, sender, &log);
+        println!("after switching to Microsoft IME: taken={taken}");
+        if taken {
+            return Err("the text was reported taken with Microsoft IME active".to_owned());
+        }
         Ok(())
     }
 
@@ -249,6 +291,12 @@ mod harness {
 
     /// Tries to switch to Microsoft IME, for the log only.
     fn try_microsoft_ime(profiles: &ITfInputProcessorProfileMgr) {
+        let result = switch_to_microsoft_ime(profiles);
+        println!("switching to Microsoft IME instead: {result:?}");
+    }
+
+    /// Switches this process to Microsoft IME.
+    fn switch_to_microsoft_ime(profiles: &ITfInputProcessorProfileMgr) -> Result<(), String> {
         let clsid = GUID::from_u128(0x03b5835f_f03c_411b_9ce2_aa23e1171e36);
         let profile = GUID::from_u128(0xa76c93d9_5523_4e90_aafa_4db112f9ac76);
         let result = unsafe {
@@ -261,7 +309,7 @@ mod harness {
                 TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
             )
         };
-        println!("switching to Microsoft IME instead: {result:?}");
+        result.map_err(|error| format!("switching to Microsoft IME: {error}"))
     }
 
     /// Adds a keyboard layout or text service to this user's input methods,
