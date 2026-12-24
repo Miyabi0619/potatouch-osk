@@ -133,7 +133,6 @@ mod harness {
         }
         .map_err(|error| format!("profile manager: {error}"))?;
         // TSF must run on this thread before a profile can be switched to.
-        // RichEdit starts it; this makes sure, and is harmless if it did.
         let thread_mgr: ITfThreadMgr =
             unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|error| format!("thread manager: {error}"))?;
@@ -152,6 +151,30 @@ mod harness {
         println!("profile activated");
         pump(Duration::from_millis(300));
         print_active_profile(&profiles);
+
+        // RichEdit hands TSF its document when TSF is on and it gets focus,
+        // so turn its TSF support on again and focus it again now.
+        unsafe {
+            SendMessageW(
+                edit,
+                EM_SETEDITSTYLE,
+                Some(WPARAM(0)),
+                Some(LPARAM(SES_USECTF as isize)),
+            );
+            SendMessageW(
+                edit,
+                EM_SETEDITSTYLE,
+                Some(WPARAM(SES_USECTF)),
+                Some(LPARAM(SES_USECTF as isize)),
+            );
+            let _ = SetFocus(None);
+        }
+        pump(Duration::from_millis(100));
+        unsafe {
+            let _ = SetFocus(Some(edit));
+        }
+        pump(Duration::from_millis(300));
+        report_focus(&thread_mgr);
 
         let sink = wait_for_sink(Duration::from_secs(5))
             .ok_or("no sink window on this thread: the text service did not start")?;
@@ -189,6 +212,17 @@ mod harness {
             ));
         }
         Ok(())
+    }
+
+    /// Says whether TSF has a focused document on this thread, for the log.
+    fn report_focus(thread_mgr: &ITfThreadMgr) {
+        match unsafe { thread_mgr.GetFocus() } {
+            Ok(document) => match unsafe { document.GetTop() } {
+                Ok(_) => println!("TSF focus: a document with a context"),
+                Err(error) => println!("TSF focus: a document without a context: {error}"),
+            },
+            Err(error) => println!("TSF focus: none ({error})"),
+        }
     }
 
     /// Makes potatouch the input method of this process. Tries the newer
