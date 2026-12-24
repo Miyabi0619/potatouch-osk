@@ -54,6 +54,7 @@ mod harness {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::Ime::ImmDisableIME;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         LoadKeyboardLayoutW, SetFocus, HKL, KLF_ACTIVATE,
     };
@@ -64,11 +65,11 @@ mod harness {
         TF_PROFILETYPE_KEYBOARDLAYOUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetForegroundWindow,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PeekMessageW,
-        RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow,
-        TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_COPYDATA,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
+        GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        PeekMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW,
+        ShowWindow, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE,
+        WM_COPYDATA, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
     /// Text typed through the text service.
@@ -217,17 +218,91 @@ mod harness {
             ));
         }
 
-        // With another input method there is no sink, so the keyboard must
-        // hear "not taken" and type the text itself.
-        switch_away_from_potatouch(&profiles, japanese_layout)?;
-        pump(Duration::from_millis(500));
-        print_active_profile(&profiles);
-        let taken = potatouch_link::client::commit(CLIENT_TEXT, sender, &log);
-        println!("after switching to Microsoft IME: taken={taken}");
+        // Where potatouch is not the input method there is no sink, so the
+        // keyboard must hear "not taken" and type the text itself. Switch
+        // this thread away from potatouch if TSF allows it; CI machines may
+        // refuse, and then a window on a thread without any input method
+        // stands in for such an app.
+        let taken = match switch_away_from_potatouch(&profiles, japanese_layout) {
+            Ok(()) => {
+                pump(Duration::from_millis(500));
+                print_active_profile(&profiles);
+                potatouch_link::client::commit(CLIENT_TEXT, sender, &log)
+            }
+            Err(error) => {
+                println!("{error}; using a window on a thread without an input method");
+                commit_to_plain_window(sender, &log)?
+            }
+        };
+        println!("without potatouch: taken={taken}");
         if taken {
-            return Err("the text was reported taken with Microsoft IME active".to_owned());
+            return Err("the text was reported taken where potatouch is not active".to_owned());
         }
         Ok(())
+    }
+
+    /// Opens a window on a new thread that has no input method at all, makes
+    /// it the foreground window, and hands it text with the keyboard's code.
+    fn commit_to_plain_window(sender: HWND, log: &dyn Fn(&str)) -> Result<bool, String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, window) = mpsc::channel::<isize>();
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || unsafe {
+                let _ = ImmDisableIME(GetCurrentThreadId());
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("no input method"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    150,
+                    150,
+                    300,
+                    150,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .map(|hwnd| hwnd.0 as isize)
+                .unwrap_or(0);
+                let _ = ready.send(hwnd);
+                let mut message = MSG::default();
+                while !stop.load(Ordering::SeqCst) {
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if hwnd != 0 {
+                    let _ = DestroyWindow(HWND(hwnd as *mut c_void));
+                }
+            })
+        };
+        let hwnd = window
+            .recv()
+            .map_err(|_| "the plain window thread stopped".to_owned())?;
+        let result = if hwnd == 0 {
+            Err("could not open the plain window".to_owned())
+        } else {
+            let hwnd = HWND(hwnd as *mut c_void);
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            pump(Duration::from_millis(300));
+            if unsafe { GetForegroundWindow() } != hwnd {
+                Err("the plain window did not become the foreground window".to_owned())
+            } else {
+                Ok(potatouch_link::client::commit(CLIENT_TEXT, sender, log))
+            }
+        };
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
+        result
     }
 
     /// Says whether TSF has a focused document on this thread, for the log.
