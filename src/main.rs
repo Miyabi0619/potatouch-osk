@@ -21,6 +21,7 @@ mod sender;
 mod settings;
 mod startup;
 mod tip_link;
+mod trace;
 mod tray;
 mod window;
 

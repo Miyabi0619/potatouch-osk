@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::service::TextService;
+use crate::trace;
 
 /// The sink of this thread and the service it feeds.
 struct Sink {
@@ -96,6 +97,7 @@ unsafe extern "system" fn window_proc(
     }
     let sender = HWND(wparam.0 as *mut _);
     if !is_keyboard(sender) {
+        trace::line("sink: refused a sender that is not the keyboard");
         return LRESULT(0);
     }
     let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
@@ -113,6 +115,10 @@ unsafe extern "system" fn window_proc(
     });
     match service {
         Some(service) if service.commit(text).is_ok() => LRESULT(COMMIT_ACCEPTED),
-        _ => LRESULT(0),
+        Some(_) => LRESULT(0),
+        None => {
+            trace::line("sink: no service on this window");
+            LRESULT(0)
+        }
     }
 }

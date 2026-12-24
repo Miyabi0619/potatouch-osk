@@ -84,6 +84,7 @@ pub fn emit(output: &Output) {
             return;
         }
     }
+    crate::trace::line(&format!("emit: SendInput {}", output_kind(output)));
     let inputs = build_inputs(output);
     if inputs.is_empty() {
         return;
@@ -219,6 +220,17 @@ pub fn build_chord_inputs(chord: &KeyChord) -> Vec<INPUT> {
         inputs.push(key_input(*vk, KEYEVENTF_KEYUP));
     }
     inputs
+}
+
+/// What kind of output this is, for the log (never the text itself).
+fn output_kind(output: &Output) -> String {
+    match output {
+        Output::Romaji(text) => format!("romaji len={}", text.chars().count()),
+        Output::Unicode(text) => format!("unicode len={}", text.chars().count()),
+        Output::Vk { vk, count } => format!("vk={vk:#x} count={count}"),
+        Output::SwitchTab(_) => "switch-tab".to_owned(),
+        Output::EmojiPicker => "emoji-picker".to_owned(),
+    }
 }
 
 #[cfg(test)]

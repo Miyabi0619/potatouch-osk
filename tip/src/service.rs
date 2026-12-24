@@ -9,11 +9,11 @@ use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::UI::TextServices::{
     ITfContext, ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfTextInputProcessorEx,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr,
-    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ES_ASYNCDONTCARE,
-    TF_ES_READWRITE, TF_SELECTION, TF_SELECTIONSTYLE,
+    INSERT_TEXT_AT_SELECTION_FLAGS, TF_AE_NONE, TF_ANCHOR_END, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_SELECTION, TF_SELECTIONSTYLE,
 };
 
-use crate::{sink, ObjectCount};
+use crate::{sink, trace, ObjectCount};
 
 /// A COM pointer that is only ever used on the thread that made it.
 ///
@@ -47,27 +47,36 @@ impl TextService {
     }
 
     /// Inserts `text` at the selection of the focused text field on this
-    /// thread. Returns an error when there is no focused field, so the
-    /// keyboard can type the text another way.
+    /// thread. Returns an error unless the text is in the field when this
+    /// returns, so the keyboard can type it another way instead.
     pub fn commit(&self, text: Vec<u16>) -> Result<()> {
+        let length = text.len();
+        let result = self.insert(text);
+        trace::line(&format!("commit: {length} units -> {result:?}"));
+        result
+    }
+
+    fn insert(&self, text: Vec<u16>) -> Result<()> {
         let (thread_mgr, client_id) = {
             let active = self.active.lock().map_err(|_| E_UNEXPECTED)?;
             let active = active.as_ref().ok_or(E_UNEXPECTED)?;
             (active.0.thread_mgr.clone(), active.0.client_id)
         };
         // The lock is released before TSF may call back into us.
-        let context = unsafe { thread_mgr.GetFocus()?.GetTop()? };
+        let document = unsafe { thread_mgr.GetFocus() }
+            .inspect_err(|error| trace::line(&format!("commit: no focused document: {error:?}")))?;
+        let context = unsafe { document.GetTop() }
+            .inspect_err(|error| trace::line(&format!("commit: no context: {error:?}")))?;
         let session: ITfEditSession = InsertText {
             context: Apartment(context.clone()),
             text,
         }
         .into();
+        // A synchronous session tells us whether the text went in. An app
+        // that cannot grant one right now answers TF_E_SYNCHRONOUS, and the
+        // keyboard then types the text with SendInput.
         let status = unsafe {
-            context.RequestEditSession(
-                client_id,
-                &session,
-                TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-            )?
+            context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READWRITE)?
         };
         status.ok()
     }
@@ -79,6 +88,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
     }
 
     fn Deactivate(&self) -> Result<()> {
+        trace::line("deactivate");
         sink::close();
         if let Ok(mut active) = self.active.lock() {
             *active = None;
@@ -90,6 +100,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     fn ActivateEx(&self, thread_mgr: Ref<ITfThreadMgr>, client_id: u32, _flags: u32) -> Result<()> {
         let thread_mgr = thread_mgr.ok()?.clone();
+        trace::line(&format!("activate: client={client_id}"));
         {
             let mut active = self.active.lock().map_err(|_| E_UNEXPECTED)?;
             *active = Some(Apartment(Active {
@@ -99,7 +110,9 @@ impl ITfTextInputProcessorEx_Impl for TextService_Impl {
         }
         // Without the sink the keyboard simply keeps typing with SendInput,
         // so a failure here must not fail the activation.
-        let _ = sink::open(self.to_object());
+        if let Err(error) = sink::open(self.to_object()) {
+            trace::line(&format!("activate: sink failed: {error:?}"));
+        }
         Ok(())
     }
 }
@@ -117,8 +130,9 @@ impl ITfEditSession_Impl for InsertText_Impl {
         let context = &self.context.0;
         let insert: ITfInsertAtSelection = context.cast()?;
         let range = unsafe {
-            insert.InsertTextAtSelection(cookie, INSERT_TEXT_AT_SELECTION_FLAGS(0), &self.text)?
-        };
+            insert.InsertTextAtSelection(cookie, INSERT_TEXT_AT_SELECTION_FLAGS(0), &self.text)
+        }
+        .inspect_err(|error| trace::line(&format!("edit: insert failed: {error:?}")))?;
         unsafe { range.Collapse(cookie, TF_ANCHOR_END)? };
         let mut selection = TF_SELECTION {
             range: ManuallyDrop::new(Some(range)),

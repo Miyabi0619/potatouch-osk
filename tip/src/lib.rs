@@ -15,6 +15,7 @@ mod factory;
 mod register;
 mod service;
 mod sink;
+mod trace;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
