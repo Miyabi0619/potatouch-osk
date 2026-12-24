@@ -9,6 +9,7 @@ name = "potatouch"
 path = "src/main.rs"
 
 [dependencies]
+potatouch-link = { path = "link", features = ["client"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
@@ -23,6 +24,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -36,6 +38,9 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[workspace]
+members = [".", "link", "tip", "tip-harness"]
 
 [profile.release]
 opt-level = "s"
