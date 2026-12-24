@@ -61,6 +61,7 @@ mod harness {
         CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITfInputProcessorProfileMgr,
         ITfInputProcessorProfiles, ITfThreadMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE,
         TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS, TF_PROFILETYPE_INPUTPROCESSOR,
+        TF_PROFILETYPE_KEYBOARDLAYOUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetForegroundWindow,
@@ -84,10 +85,16 @@ mod harness {
         // CI machines have only English; the Japanese profile needs Japanese
         // among this user's input languages.
         install_layout_or_tip("0x0411:00000411;");
-        match unsafe { LoadKeyboardLayoutW(w!("00000411"), KLF_ACTIVATE) } {
-            Ok(layout) => println!("Japanese keyboard layout loaded: {:?}", layout.0),
-            Err(error) => println!("LoadKeyboardLayoutW: {error}"),
-        }
+        let japanese_layout = match unsafe { LoadKeyboardLayoutW(w!("00000411"), KLF_ACTIVATE) } {
+            Ok(layout) => {
+                println!("Japanese keyboard layout loaded: {:?}", layout.0);
+                layout
+            }
+            Err(error) => {
+                println!("LoadKeyboardLayoutW: {error}");
+                HKL::default()
+            }
+        };
         install_layout_or_tip(&format!(
             "0x{PROFILE_LANGID:04X}:{{{:?}}}{{{:?}}};",
             GUID::from_u128(TEXT_SERVICE_CLSID),
@@ -212,7 +219,7 @@ mod harness {
 
         // With another input method there is no sink, so the keyboard must
         // hear "not taken" and type the text itself.
-        switch_to_microsoft_ime(&profiles)?;
+        switch_away_from_potatouch(&profiles, japanese_layout)?;
         pump(Duration::from_millis(500));
         print_active_profile(&profiles);
         let taken = potatouch_link::client::commit(CLIENT_TEXT, sender, &log);
@@ -310,6 +317,31 @@ mod harness {
             )
         };
         result.map_err(|error| format!("switching to Microsoft IME: {error}"))
+    }
+
+    /// Makes something other than potatouch the input method: Microsoft IME
+    /// if it can, else the plain Japanese keyboard layout.
+    fn switch_away_from_potatouch(
+        profiles: &ITfInputProcessorProfileMgr,
+        japanese_layout: HKL,
+    ) -> Result<(), String> {
+        let Err(ime) = switch_to_microsoft_ime(profiles) else {
+            println!("switched to Microsoft IME");
+            return Ok(());
+        };
+        println!("{ime}");
+        unsafe {
+            profiles.ActivateProfile(
+                TF_PROFILETYPE_KEYBOARDLAYOUT,
+                PROFILE_LANGID,
+                std::ptr::null(),
+                std::ptr::null(),
+                japanese_layout,
+                TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+            )
+        }
+        .map(|()| println!("switched to the Japanese keyboard layout"))
+        .map_err(|error| format!("switching to the Japanese keyboard layout: {error}"))
     }
 
     /// Adds a keyboard layout or text service to this user's input methods,
