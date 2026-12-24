@@ -2,8 +2,7 @@
 //! way the keyboard does, end to end:
 //!
 //! 1. adds potatouch to this user's input methods (as the installer does),
-//! 2. opens a TSF-aware edit box (RichEdit with TSF on) and makes potatouch
-//!    its input method,
+//! 2. opens an edit box and makes potatouch its input method,
 //! 3. finds the text service's sink window on this thread,
 //! 4. sends it the text the way `potatouch.exe` does (`WM_COPYDATA` from a
 //!    window of the keyboard's class), and
@@ -68,10 +67,6 @@ mod harness {
     /// Text typed through the text service.
     const TEXT: &str = "ぽてとテスト";
 
-    /// RichEdit's `EM_SETEDITSTYLE` and its "use TSF" style.
-    const EM_SETEDITSTYLE: u32 = 0x0400 + 204;
-    const SES_USECTF: usize = 0x0001_0000;
-
     pub fn run() -> Result<(), String> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
             .ok()
@@ -90,14 +85,13 @@ mod harness {
             GUID::from_u128(PROFILE_GUID)
         ));
 
-        // RichEdit talks to TSF itself once SES_USECTF is on, like a modern
-        // app. A plain EDIT box would depend on the IMM bridge instead.
-        unsafe { LoadLibraryW(w!("Msftedit.dll")) }
-            .map_err(|error| format!("Msftedit.dll: {error}"))?;
+        // A plain EDIT box, like most Win32 apps: it knows nothing of TSF,
+        // and Windows bridges it to TSF (CUAS). Activating TSF ourselves
+        // would turn that bridge off and leave TSF an empty context.
         let edit = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("RICHEDIT50W"),
+                w!("EDIT"),
                 w!(""),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 100,
@@ -111,15 +105,6 @@ mod harness {
             )
         }
         .map_err(|error| format!("edit box: {error}"))?;
-        let style = unsafe {
-            SendMessageW(
-                edit,
-                EM_SETEDITSTYLE,
-                Some(WPARAM(SES_USECTF)),
-                Some(LPARAM(SES_USECTF as isize)),
-            )
-        };
-        println!("RichEdit styles {:#x}", style.0);
         unsafe {
             let _ = ShowWindow(edit, SW_SHOW);
             let foreground = SetForegroundWindow(edit).as_bool();
@@ -132,14 +117,10 @@ mod harness {
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)
         }
         .map_err(|error| format!("profile manager: {error}"))?;
-        // TSF must run on this thread before a profile can be switched to.
+        // Only to look at TSF's focus; it is not activated here.
         let thread_mgr: ITfThreadMgr =
             unsafe { CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|error| format!("thread manager: {error}"))?;
-        match unsafe { thread_mgr.Activate() } {
-            Ok(client) => println!("thread manager active, client {client}"),
-            Err(error) => println!("ITfThreadMgr::Activate: {error}"),
-        }
         print_active_profile(&profiles);
         print_profiles(&profiles);
         if let Err(error) = activate_potatouch(&profiles) {
@@ -152,21 +133,7 @@ mod harness {
         pump(Duration::from_millis(300));
         print_active_profile(&profiles);
 
-        // RichEdit hands TSF its document when TSF is on and it gets focus,
-        // so turn its TSF support on again and focus it again now.
         unsafe {
-            SendMessageW(
-                edit,
-                EM_SETEDITSTYLE,
-                Some(WPARAM(0)),
-                Some(LPARAM(SES_USECTF as isize)),
-            );
-            SendMessageW(
-                edit,
-                EM_SETEDITSTYLE,
-                Some(WPARAM(SES_USECTF)),
-                Some(LPARAM(SES_USECTF as isize)),
-            );
             let _ = SetFocus(None);
         }
         pump(Duration::from_millis(100));
