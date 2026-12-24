@@ -142,7 +142,13 @@ mod harness {
             Err(error) => println!("ITfThreadMgr::Activate: {error}"),
         }
         print_active_profile(&profiles);
-        activate_potatouch(&profiles)?;
+        print_profiles(&profiles);
+        if let Err(error) = activate_potatouch(&profiles) {
+            // Tells a broken registration apart from a machine where TSF
+            // cannot switch input methods at all.
+            try_microsoft_ime(&profiles);
+            return Err(error);
+        }
         println!("profile activated");
         pump(Duration::from_millis(300));
         print_active_profile(&profiles);
@@ -215,6 +221,46 @@ mod harness {
             older.ActivateLanguageProfile(&clsid, PROFILE_LANGID, &profile)
         }
         .map_err(|error| format!("ActivateProfile: {newer}; ActivateLanguageProfile: {error}"))
+    }
+
+    /// Lists the Japanese profiles TSF knows, with whether each is enabled.
+    fn print_profiles(profiles: &ITfInputProcessorProfileMgr) {
+        let list = match unsafe { profiles.EnumProfiles(PROFILE_LANGID) } {
+            Ok(list) => list,
+            Err(error) => {
+                println!("EnumProfiles: {error}");
+                return;
+            }
+        };
+        loop {
+            let mut entry = [TF_INPUTPROCESSORPROFILE::default()];
+            let mut fetched = 0u32;
+            if unsafe { list.Next(&mut entry, &mut fetched) }.is_err() || fetched == 0 {
+                break;
+            }
+            let entry = &entry[0];
+            println!(
+                "profile: type={} clsid={:?} profile={:?} flags={:#x}",
+                entry.dwProfileType, entry.clsid, entry.guidProfile, entry.dwFlags
+            );
+        }
+    }
+
+    /// Tries to switch to Microsoft IME, for the log only.
+    fn try_microsoft_ime(profiles: &ITfInputProcessorProfileMgr) {
+        let clsid = GUID::from_u128(0x03b5835f_f03c_411b_9ce2_aa23e1171e36);
+        let profile = GUID::from_u128(0xa76c93d9_5523_4e90_aafa_4db112f9ac76);
+        let result = unsafe {
+            profiles.ActivateProfile(
+                TF_PROFILETYPE_INPUTPROCESSOR,
+                PROFILE_LANGID,
+                &clsid,
+                &profile,
+                HKL::default(),
+                TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
+            )
+        };
+        println!("switching to Microsoft IME instead: {result:?}");
     }
 
     /// Adds a keyboard layout or text service to this user's input methods,

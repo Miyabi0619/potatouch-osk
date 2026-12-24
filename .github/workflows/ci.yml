@@ -94,6 +94,9 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release -p potatouch-tip-harness
+          # TSF switches input methods through ctfmon, which a CI session may lack.
+          if (-not (Get-Process ctfmon -ErrorAction SilentlyContinue)) { Start-Process "$env:WINDIR\System32\ctfmon.exe"; Start-Sleep -Seconds 2 }
+          Get-Process ctfmon -ErrorAction SilentlyContinue | Format-Table Id, SessionId
           $dll = (Resolve-Path target\release\potatouch_tip.dll).Path
           $reg = Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
           if ($reg.ExitCode -ne 0) { Write-Error "regsvr32 failed with $($reg.ExitCode)"; exit 1 }
