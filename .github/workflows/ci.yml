@@ -94,14 +94,16 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release -p potatouch-tip-harness
-          # TSF switches input methods through ctfmon, which a CI session may lack.
-          if (-not (Get-Process ctfmon -ErrorAction SilentlyContinue)) { Start-Process "$env:WINDIR\System32\ctfmon.exe"; Start-Sleep -Seconds 2 }
-          Get-Process ctfmon -ErrorAction SilentlyContinue | Format-Table Id, SessionId
           $dll = (Resolve-Path target\release\potatouch_tip.dll).Path
           $reg = Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
           if ($reg.ExitCode -ne 0) { Write-Error "regsvr32 failed with $($reg.ExitCode)"; exit 1 }
-          reg query "HKLM\Software\Classes\CLSID\{C298189E-FED7-4EC4-AB29-FE0C3AA3294E}" /s
-          reg query "HKLM\SOFTWARE\Microsoft\CTF\TIP\{C298189E-FED7-4EC4-AB29-FE0C3AA3294E}" /s
+          reg query "HKLM\SOFTWARE\Microsoft\CTF\TIP\{C298189E-FED7-4EC4-AB29-FE0C3AA3294E}\LanguageProfile" /s
+          # ctfmon keeps the session's list of input methods; restart it so the
+          # newly registered one is in the list, as after a sign-in.
+          Stop-Process -Name ctfmon -Force -ErrorAction SilentlyContinue
+          Start-Process "$env:WINDIR\System32\ctfmon.exe"
+          Start-Sleep -Seconds 3
+          Get-Process ctfmon -ErrorAction SilentlyContinue | Format-Table Id, SessionId
           & target\release\potatouch-tip-harness.exe
           $code = $LASTEXITCODE
           Start-Process "$env:WINDIR\System32\regsvr32.exe" -ArgumentList '/u', '/s', "`"$dll`"" -Wait | Out-Null
